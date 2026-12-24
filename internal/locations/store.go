@@ -23,6 +23,7 @@ import (
 
 const (
 	KeyRidersGeo      = "riders:geo"
+	maxGeoLat         = 85.05112878 // Redis GEO Web Mercator latitude limit.
 	activeOrdersTTL   = 24 * time.Hour
 	stalePruneLuaCode = `if redis.call("EXISTS", KEYS[2]) == 0 then return redis.call("ZREM", KEYS[1], ARGV[1]) end return 0`
 )
@@ -217,10 +218,10 @@ func (s *Store) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float64
 	}
 
 	results := make([]NearbyRider, 0, len(locs))
+	var staleNames []string
 	for i, l := range locs {
 		if onlineVals[i] == nil {
-			// Atomic Lua prune so a rider who pings between MGET and ZREM is never evicted.
-			_ = stalePruneScript.Run(ctx, s.rdb, []string{KeyRidersGeo, OnlineKey(l.Name)}, l.Name).Err()
+			staleNames = append(staleNames, l.Name)
 			continue
 		}
 		rid, err := uuid.Parse(l.Name)
@@ -228,6 +229,14 @@ func (s *Store) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float64
 			continue
 		}
 		results = append(results, NearbyRider{RiderID: rid, DistanceKM: l.Dist})
+	}
+	if len(staleNames) > 0 {
+		// Batch atomic Lua prunes in one round-trip (avoids N serial RTTs on Upstash).
+		pipe := s.rdb.Pipeline()
+		for _, name := range staleNames {
+			stalePruneScript.Run(ctx, pipe, []string{KeyRidersGeo, OnlineKey(name)}, name)
+		}
+		_, _ = pipe.Exec(ctx)
 	}
 	return results, nil
 }
@@ -307,5 +316,5 @@ func ValidCoords(lat, lng float64) bool {
 	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
 		return false
 	}
-	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
+	return lat >= -maxGeoLat && lat <= maxGeoLat && lng >= -180 && lng <= 180
 }

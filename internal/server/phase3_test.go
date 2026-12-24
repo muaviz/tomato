@@ -3,7 +3,6 @@ package server_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/muaviz/tomato/internal/auth"
 	"github.com/muaviz/tomato/internal/config"
 	"github.com/muaviz/tomato/internal/db"
 	"github.com/muaviz/tomato/internal/locations"
@@ -83,10 +83,23 @@ func TestPhase3LocationsGeoTTLAndPruning(t *testing.T) {
 	defer idor.Body.Close()
 	assertErrorEnvelope(t, idor, http.StatusForbidden, "FORBIDDEN")
 
-	// Out-of-bounds lat rejected.
+	// Out-of-bounds lat (and Redis Web Mercator limit |lat| > 85.05112878) rejected with 400.
 	oob := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r1.ID+"/location", r1.Token, "", `{"lat":95,"lng":77.59}`)
 	defer oob.Body.Close()
 	assertErrorEnvelope(t, oob, http.StatusBadRequest, "INVALID_COORDINATES")
+
+	polar := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r1.ID+"/location", r1.Token, "", `{"lat":89,"lng":0}`)
+	defer polar.Body.Close()
+	assertErrorEnvelope(t, polar, http.StatusBadRequest, "INVALID_COORDINATES")
+
+	// Admin pinging a non-existent rider UUID returns 404 (prevents phantom GEO entries).
+	adminTok, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL).Sign(auth.Claims{UserID: uuid.New(), Role: auth.RoleAdmin})
+	if err != nil {
+		t.Fatalf("sign admin token: %v", err)
+	}
+	phantom := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+uuid.NewString()+"/location", adminTok, "", `{"lat":12.97,"lng":77.59}`)
+	defer phantom.Body.Close()
+	assertErrorEnvelope(t, phantom, http.StatusNotFound, "NOT_FOUND")
 
 	// Valid (0, 0) coordinates must NOT trip Go zero-value bug.
 	zeroResp := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r1.ID+"/location", r1.Token, "", `{"lat":0,"lng":0,"heading":90}`)
@@ -152,5 +165,37 @@ func TestPhase3LocationsGeoTTLAndPruning(t *testing.T) {
 	if score := rdb.ZScore(ctx, locations.KeyRidersGeo, r1.ID); score.Err() != redis.Nil {
 		t.Fatalf("expected stale rider %s pruned from riders:geo, got err=%v", r1.ID, score.Err())
 	}
-	_ = fmt.Sprintf("")
+
+	// Verify ReconcileActiveOrders rebuilds rider:active_orders:* from Postgres.
+	ev2 := doJSON(t, http.MethodPost, ts.URL+"/api/eval/actors",
+		`{"riders":0,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946}}`)
+	defer ev2.Body.Close()
+	var actors2 struct {
+		Restaurants []struct{ ID string } `json:"restaurants"`
+		Customers   []struct{ ID string } `json:"customers"`
+	}
+	_ = json.NewDecoder(ev2.Body).Decode(&actors2)
+	recOrderID := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO orders (id, customer_id, restaurant_id, assigned_rider_id, status, total, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng)
+		VALUES ($1, $2, $3, $4, 'READY', 100.00, 12.97, 77.59, 12.98, 77.60)
+	`, recOrderID, actors2.Customers[0].ID, actors2.Restaurants[0].ID, r2.ID); err != nil {
+		t.Fatalf("insert active order: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM orders WHERE id = $1`, recOrderID)
+		for _, rest := range actors2.Restaurants {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = (SELECT owner_id FROM restaurants WHERE id = $1)`, rest.ID)
+		}
+		for _, c := range actors2.Customers {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, c.ID)
+		}
+	})
+	_ = rdb.Del(ctx, locations.ActiveOrdersKey(r2.ID)).Err()
+	if err := srv.Locations.ReconcileActiveOrders(ctx); err != nil {
+		t.Fatalf("ReconcileActiveOrders: %v", err)
+	}
+	if ok, _ := rdb.SIsMember(ctx, locations.ActiveOrdersKey(r2.ID), recOrderID.String()).Result(); !ok {
+		t.Fatalf("expected reconciled active order %s in redis set", recOrderID)
+	}
 }
