@@ -17,6 +17,7 @@ import (
 	"github.com/muaviz/tomato/internal/apierr"
 	"github.com/muaviz/tomato/internal/auth"
 	"github.com/muaviz/tomato/internal/config"
+	"github.com/muaviz/tomato/internal/dispatch"
 	"github.com/muaviz/tomato/internal/eval"
 	"github.com/muaviz/tomato/internal/locations"
 	"github.com/muaviz/tomato/internal/orders"
@@ -32,6 +33,7 @@ type Server struct {
 	Orders    *orders.Service
 	Payments  *payments.WebhookHandler
 	Locations *locations.Store
+	Dispatch  *dispatch.Engine
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
@@ -102,10 +104,15 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	locStore := locations.NewStore(rdb, pool, authSvc, cfg.RiderOnlineTTL)
 	locStore.RegisterRoutes(api)
 
+	dispatchEngine := dispatch.NewEngine(pool, locStore, authSvc, cfg, logger)
+	dispatchEngine.RegisterRoutes(api)
+
 	ordersSvc := orders.NewService(pool, authSvc, cfg.AvgRiderSpeedKMH, orders.Hooks{
-		GetRiderPos:  locStore.GetRiderPos,
+		GetRiderPos: locStore.GetRiderPos,
+		OnReady:     dispatchEngine.WakeAll,
 		OnRiderFreed: func(ctx context.Context, riderID, orderID uuid.UUID) {
 			locStore.RemoveActiveOrder(ctx, riderID, orderID)
+			dispatchEngine.WakeAll()
 		},
 	})
 	ordersSvc.RegisterRoutes(api)
@@ -121,6 +128,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 		Orders:    ordersSvc,
 		Payments:  paymentsHandler,
 		Locations: locStore,
+		Dispatch:  dispatchEngine,
 	}
 }
 
