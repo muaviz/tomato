@@ -1,0 +1,185 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humachi"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/muaviz/tomato/internal/apierr"
+	"github.com/muaviz/tomato/internal/auth"
+	"github.com/muaviz/tomato/internal/config"
+	"github.com/muaviz/tomato/internal/eval"
+	"github.com/redis/go-redis/v9"
+)
+
+const maxBodyBytes = 1 << 20 // 1 MiB
+
+type Server struct {
+	Router http.Handler
+	API    huma.API
+}
+
+func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
+	apierr.InstallHuma()
+
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(accessLogger(logger))
+	r.Use(jsonRecoverer(logger))
+	r.Use(corsMiddleware(cfg.CORSOrigins))
+	r.Use(bodyLimitMiddleware(maxBodyBytes))
+
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		apierr.WriteJSON(w, apierr.NotFound("route not found"))
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
+		apierr.WriteJSON(w, apierr.New(http.StatusMethodNotAllowed, apierr.CodeMethodNotAllowed, "method not allowed"))
+	})
+
+	// Process-only liveness check (never hits Postgres or Redis — safe for 10-min keepalive pings).
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	// Full readiness check (pings Postgres + Redis).
+	r.Get("/readyz", func(w http.ResponseWriter, req *http.Request) {
+		ctx, cancel := context.WithTimeout(req.Context(), 3*time.Second)
+		defer cancel()
+
+		pgErr := pool.Ping(ctx)
+		redisErr := rdb.Ping(ctx).Err()
+		status := http.StatusOK
+		if pgErr != nil || redisErr != nil {
+			status = http.StatusServiceUnavailable
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       status == http.StatusOK,
+			"postgres": pgErr == nil,
+			"redis":    redisErr == nil,
+		})
+	})
+
+	humaCfg := huma.DefaultConfig("Tomato Live API", "1.0.0")
+	humaCfg.DocsPath = "/docs"
+	humaCfg.OpenAPIPath = "/openapi"
+	humaCfg.DocsRenderer = huma.DocsRendererScalar
+	humaCfg.Info.Description = "Order dispatch, high-frequency rider locations, live tracking (SSE), signed payment webhooks, and grounded AI support."
+	humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		"bearerAuth": {
+			Type:         "http",
+			Scheme:       "bearer",
+			BearerFormat: "JWT",
+		},
+	}
+
+	api := humachi.New(r, humaCfg)
+
+	tokens := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
+	authSvc := auth.NewService(pool, tokens)
+	authSvc.RegisterRoutes(api)
+
+	evalSvc := eval.NewService(pool, tokens, cfg.EnableEvalHooks)
+	evalSvc.RegisterRoutes(api)
+
+	return &Server{Router: r, API: api}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap lets http.NewResponseController reach the underlying writer for SSE Flush/SetWriteDeadline.
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func accessLogger(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			// Log r.URL.Path only (never query string, so ?access_token= cannot leak into logs).
+			logger.Info("http_request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", rec.status,
+				"duration_ms", time.Since(start).Milliseconds(),
+				"request_id", middleware.GetReqID(r.Context()),
+			)
+		})
+	}
+}
+
+func jsonRecoverer(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if rec == http.ErrAbortHandler {
+						panic(rec)
+					}
+					logger.Error("panic_recovered",
+						"error", rec,
+						"stack", string(debug.Stack()),
+						"request_id", middleware.GetReqID(r.Context()),
+					)
+					apierr.WriteJSON(w, apierr.Internal("internal server error"))
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func corsMiddleware(origin string) func(http.Handler) http.Handler {
+	if origin == "" {
+		origin = "*"
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Signature, Last-Event-ID")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func bodyLimitMiddleware(limit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
