@@ -208,6 +208,24 @@ func TestPhase5SSETrackingETAAndHeartbeat(t *testing.T) {
 		t.Fatalf("did not receive status_update for rider assignment")
 	}
 
+	// Open a second SSE client via ?access_token= query fallback to verify ref-counting when one disconnects.
+	sse2Ctx, sse2Cancel := context.WithCancel(bg)
+	req2, _ := http.NewRequestWithContext(sse2Ctx, http.MethodGet, ts.URL+"/api/orders/"+orderID+"/track?access_token="+cust1.Token, nil)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("connect second SSE: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second SSE status=%d", resp2.StatusCode)
+	}
+	br2 := bufio.NewReader(resp2.Body)
+	if f := readSSEFrame(t, br2, 2*time.Second); f.Event != "snapshot" {
+		t.Fatalf("expected snapshot on second SSE, got %+v", f)
+	}
+	sse2Cancel()
+	_ = resp2.Body.Close()
+
 	// 4. Rider pings new location -> live location_update with recalculated eta_minutes.
 	p2 := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r1.ID+"/location", r1.Token, "", `{"lat":12.9750,"lng":77.5980}`)
 	p2.Body.Close()

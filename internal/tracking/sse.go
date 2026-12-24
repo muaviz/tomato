@@ -99,9 +99,8 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-flight existence & ownership check BEFORE committing 200 text/event-stream headers.
-	snap, pickup, dropoff, err := h.loadOrderSnapshot(r.Context(), claims, orderID)
-	if err != nil {
+	// Pre-flight DB-only existence & ownership check BEFORE Redis Subscribe or 200 text/event-stream headers.
+	if _, _, _, err := h.loadOrderSnapshot(r.Context(), claims, orderID, false); err != nil {
 		apierr.WriteJSON(w, err.(*apierr.APIError))
 		return
 	}
@@ -115,7 +114,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	snapshotReadStart := time.Now().UTC()
-	snap, pickup, dropoff, err = h.loadOrderSnapshot(r.Context(), claims, orderID)
+	snap, pickup, dropoff, err := h.loadOrderSnapshot(r.Context(), claims, orderID, true)
 	if err != nil {
 		apierr.WriteJSON(w, err.(*apierr.APIError))
 		return
@@ -129,7 +128,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	if err := writeSSE(rc, w, ": \n\nretry: 3000\n\n"); err != nil {
+	if err := writeSSE(rc, w, "retry: 3000\n\n"); err != nil {
 		return
 	}
 
@@ -179,6 +178,9 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case "location_update":
 				var le locations.LocationEvent
 				if err := json.Unmarshal(raw, &le); err != nil {
+					continue
+				}
+				if curRider == nil || le.RiderID != *curRider {
 					continue
 				}
 				curPos = &orders.RiderLocationDTO{Lat: le.Lat, Lng: le.Lng, UpdatedAt: le.TS}
@@ -247,7 +249,7 @@ func (h *SSEHandler) authenticate(r *http.Request) (auth.Claims, error) {
 	return auth.Claims{}, apierr.Unauthorized("missing Authorization Bearer header or access_token query param")
 }
 
-func (h *SSEHandler) loadOrderSnapshot(ctx context.Context, claims auth.Claims, orderID uuid.UUID) (sseSnapshot, orders.Point, orders.Point, error) {
+func (h *SSEHandler) loadOrderSnapshot(ctx context.Context, claims auth.Claims, orderID uuid.UUID, includePos bool) (sseSnapshot, orders.Point, orders.Point, error) {
 	var (
 		status        string
 		customerID    uuid.UUID
@@ -285,8 +287,10 @@ func (h *SSEHandler) loadOrderSnapshot(ctx context.Context, claims auth.Claims, 
 	if assignedRider != nil {
 		v := assignedRider.String()
 		riderIDStr = &v
-		if pos, ok := h.locStore.GetRiderPos(ctx, *assignedRider); ok {
-			riderPos = pos
+		if includePos {
+			if pos, ok := h.locStore.GetRiderPos(ctx, *assignedRider); ok {
+				riderPos = pos
+			}
 		}
 	}
 	eta, dist := ComputeETA(status, assignedRider != nil, pickup, dropoff, riderPos, h.speedKMH)
