@@ -66,6 +66,7 @@ func main() {
 	if err := srv.Locations.ReconcileActiveOrders(ctx); err != nil {
 		logger.Error("reconcile_active_orders_failed", "error", err)
 	}
+	srv.TrackingHub.Start(ctx)
 	srv.Dispatch.Start(ctx)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -96,5 +97,6 @@ func main() {
 			logger.Error("server_shutdown_error", "error", err)
 		}
 		srv.Dispatch.Wait()
+		srv.TrackingHub.Close()
 	}
 }

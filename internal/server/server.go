@@ -22,18 +22,20 @@ import (
 	"github.com/muaviz/tomato/internal/locations"
 	"github.com/muaviz/tomato/internal/orders"
 	"github.com/muaviz/tomato/internal/payments"
+	"github.com/muaviz/tomato/internal/tracking"
 	"github.com/redis/go-redis/v9"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
 
 type Server struct {
-	Router    http.Handler
-	API       huma.API
-	Orders    *orders.Service
-	Payments  *payments.WebhookHandler
-	Locations *locations.Store
-	Dispatch  *dispatch.Engine
+	Router      http.Handler
+	API         huma.API
+	Orders      *orders.Service
+	Payments    *payments.WebhookHandler
+	Locations   *locations.Store
+	Dispatch    *dispatch.Engine
+	TrackingHub *tracking.Hub
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
@@ -104,12 +106,23 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	locStore := locations.NewStore(rdb, pool, authSvc, cfg.RiderOnlineTTL)
 	locStore.RegisterRoutes(api)
 
+	publishStatus := func(ctx context.Context, ev orders.StatusEvent) {
+		tracking.PublishStatusEvent(ctx, locStore, ev)
+	}
+	computeETA := func(status string, hasRider bool, pickup, dropoff orders.Point, riderPos *orders.RiderLocationDTO) *int {
+		eta, _ := tracking.ComputeETA(status, hasRider, pickup, dropoff, riderPos, cfg.AvgRiderSpeedKMH)
+		return eta
+	}
+
 	dispatchEngine := dispatch.NewEngine(pool, locStore, authSvc, cfg, logger)
+	dispatchEngine.SetCallbacks(publishStatus, computeETA)
 	dispatchEngine.RegisterRoutes(api)
 
 	ordersSvc := orders.NewService(pool, authSvc, cfg.AvgRiderSpeedKMH, orders.Hooks{
-		GetRiderPos: locStore.GetRiderPos,
-		OnReady:     dispatchEngine.WakeAll,
+		GetRiderPos:    locStore.GetRiderPos,
+		ComputeETA:     computeETA,
+		OnStatusChange: publishStatus,
+		OnReady:        dispatchEngine.WakeAll,
 		OnRiderFreed: func(ctx context.Context, riderID, orderID uuid.UUID) {
 			locStore.RemoveActiveOrder(ctx, riderID, orderID)
 			dispatchEngine.WakeAll()
@@ -118,28 +131,42 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	ordersSvc.RegisterRoutes(api)
 
 	// Mount raw-body payment webhook directly on chi so exact request bytes are verified before parsing.
-	paymentsHandler := payments.NewWebhookHandler(pool, cfg.PaymentWebhookSecret, cfg.WebhookTolerance, nil)
+	paymentsHandler := payments.NewWebhookHandler(pool, cfg.PaymentWebhookSecret, cfg.WebhookTolerance, publishStatus)
 	r.Post("/api/payments/webhook", paymentsHandler.ServeHTTP)
 	payments.RegisterOpenAPI(api)
 
+	// Mount SSE tracking directly on chi so auth/ownership JSON errors run before flushing 200 text/event-stream.
+	trackingHub := tracking.NewHub(rdb, logger)
+	sseHandler := tracking.NewSSEHandler(pool, locStore, authSvc, tokens, trackingHub, cfg.AvgRiderSpeedKMH, cfg.SSEHeartbeat)
+	r.Get("/api/orders/{id}/track", sseHandler.ServeHTTP)
+	tracking.RegisterOpenAPI(api)
+
 	return &Server{
-		Router:    r,
-		API:       api,
-		Orders:    ordersSvc,
-		Payments:  paymentsHandler,
-		Locations: locStore,
-		Dispatch:  dispatchEngine,
+		Router:      r,
+		API:         api,
+		Orders:      ordersSvc,
+		Payments:    paymentsHandler,
+		Locations:   locStore,
+		Dispatch:    dispatchEngine,
+		TrackingHub: trackingHub,
 	}
 }
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status  int
+	written bool
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
 	sr.status = code
+	sr.written = true
 	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(p []byte) (int, error) {
+	sr.written = true
+	return sr.ResponseWriter.Write(p)
 }
 
 func (sr *statusRecorder) Flush() {
@@ -184,6 +211,9 @@ func jsonRecoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 						"stack", string(debug.Stack()),
 						"request_id", middleware.GetReqID(r.Context()),
 					)
+					if sr, ok := w.(*statusRecorder); ok && sr.written {
+						return
+					}
 					apierr.WriteJSON(w, apierr.Internal("internal server error"))
 				}
 			}()
