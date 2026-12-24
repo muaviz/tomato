@@ -185,6 +185,15 @@ func TestPhase4DispatchRacesExpiryAndOrphanRecovery(t *testing.T) {
 		t.Fatalf("got offer for order %s, want %s", gotOrder1, order1)
 	}
 
+	// IDOR: rider 2 cannot list or accept rider 1's offers.
+	idorList := doAuthJSON(t, http.MethodGet, ts.URL+"/api/riders/"+r1.ID+"/offers", r2.Token, "", "")
+	defer idorList.Body.Close()
+	assertErrorEnvelope(t, idorList, http.StatusForbidden, "FORBIDDEN")
+
+	idorAccept := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r1.ID+"/offers/"+offer1+"/accept", r2.Token, "", "")
+	defer idorAccept.Body.Close()
+	assertErrorEnvelope(t, idorAccept, http.StatusForbidden, "FORBIDDEN")
+
 	// 2. G1 double-accept race: 10 concurrent accepts on same offer -> 1 x 200, 9 x 409!
 	var wg sync.WaitGroup
 	var okCount, conflictCount atomic.Int32
@@ -230,6 +239,12 @@ func TestPhase4DispatchRacesExpiryAndOrphanRecovery(t *testing.T) {
 
 	if _, err := pool.Exec(bg, `UPDATE dispatch_offers SET expires_at = NOW() - interval '1 second' WHERE id = $1`, offer2); err != nil {
 		t.Fatalf("backdate offer2: %v", err)
+	}
+	// Expired offers must be hidden from GET /api/riders/{id}/offers even before the sweeper runs.
+	hiddenResp := doAuthJSON(t, http.MethodGet, ts.URL+"/api/riders/"+r2.ID+"/offers", r2.Token, "", "")
+	defer hiddenResp.Body.Close()
+	if hb, _ := io.ReadAll(hiddenResp.Body); !strings.Contains(string(hb), `"offers":[]`) {
+		t.Fatalf("expected expired offer hidden from /offers, got %s", hb)
 	}
 	late := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r2.ID+"/offers/"+offer2+"/accept", r2.Token, "", "")
 	defer late.Body.Close()

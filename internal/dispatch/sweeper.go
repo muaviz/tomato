@@ -81,12 +81,14 @@ func (e *Engine) expireDueOffers(ctx context.Context) bool {
 		}
 		rows.Close()
 
+		progressed := false
 		for _, oid := range orderIDs {
 			if e.expireOffersForOrder(ctx, oid) {
 				expiredAny = true
+				progressed = true
 			}
 		}
-		if len(orderIDs) < expiryBatchSize || ctx.Err() != nil {
+		if !progressed || len(orderIDs) < expiryBatchSize || ctx.Err() != nil {
 			return expiredAny
 		}
 	}

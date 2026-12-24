@@ -264,21 +264,25 @@ func (e *Engine) AcceptOffer(ctx context.Context, input *AcceptOfferInput) (*Acc
 		return nil, apierr.Internal("failed to commit assignment")
 	}
 
-	// Post-commit: if rider is now full, release their other pending offers in separate orders->offers TXs
+	// Post-commit: decouple from caller's HTTP context so client disconnect doesn't abort cleanup.
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer postCancel()
+
+	// If rider is now full, release their other pending offers in separate orders->offers TXs
 	// so those orders re-dispatch immediately instead of waiting 30s to expire.
 	if newActive == capacity {
-		e.cancelRiderOtherPendingOffers(ctx, riderID, offerID)
+		e.cancelRiderOtherPendingOffers(postCtx, riderID, offerID)
 	}
-	e.locStore.AddActiveOrder(ctx, riderID, orderID)
+	e.locStore.AddActiveOrder(postCtx, riderID, orderID)
 
 	riderIDStr := riderID.String()
 	var eta *int
 	if e.computeETA != nil {
-		pos, _ := e.locStore.GetRiderPos(ctx, riderID)
+		pos, _ := e.locStore.GetRiderPos(postCtx, riderID)
 		eta = e.computeETA(orders.StatusReady, true, pickup, dropoff, pos)
 	}
 	if e.onStatusChange != nil {
-		e.onStatusChange(ctx, orders.StatusEvent{
+		e.onStatusChange(postCtx, orders.StatusEvent{
 			OrderID:         orderID.String(),
 			Status:          orders.StatusReady,
 			AssignedRiderID: &riderIDStr,

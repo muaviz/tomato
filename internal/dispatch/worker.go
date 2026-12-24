@@ -211,6 +211,11 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 		e.WakeSweeper()
 		return
 	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		e.logger.Error("dispatch_check_offer_error", "order_id", job.OrderID, "error", err)
+		e.releaseJobRetry(ctx, job.OrderID, 1*time.Second)
+		return
+	}
 
 	stage := job.RadiusStage
 	if stage < 0 || stage >= len(e.cfg.RadiiKm) {
@@ -315,7 +320,15 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []uuid.UUID) 
 }
 
 // createOffer locks in strict ascending order: orders -> riders -> dispatch_jobs.
+// Any retry/lock-release happens strictly AFTER the transaction returns so pool connections are never nested.
 func (e *Engine) createOffer(ctx context.Context, orderID, riderID uuid.UUID) {
+	delay, retry := e.createOfferTX(ctx, orderID, riderID)
+	if retry {
+		e.releaseJobRetry(ctx, orderID, delay)
+	}
+}
+
+func (e *Engine) createOfferTX(ctx context.Context, orderID, riderID uuid.UUID) (time.Duration, bool) {
 	offerTTLSecs := int(e.cfg.OfferTTL.Seconds())
 	if offerTTLSecs <= 0 {
 		offerTTLSecs = 30
@@ -323,8 +336,7 @@ func (e *Engine) createOffer(ctx context.Context, orderID, riderID uuid.UUID) {
 
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
-		e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-		return
+		return 500 * time.Millisecond, true
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -333,13 +345,12 @@ func (e *Engine) createOffer(ctx context.Context, orderID, riderID uuid.UUID) {
 		assignedRider *uuid.UUID
 	)
 	if err := tx.QueryRow(ctx, `SELECT status, assigned_rider_id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&status, &assignedRider); err != nil {
-		e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-		return
+		return 500 * time.Millisecond, true
 	}
 	if status != orders.StatusReady || assignedRider != nil {
 		_, _ = tx.Exec(ctx, `DELETE FROM dispatch_jobs WHERE order_id = $1`, orderID)
 		_ = tx.Commit(ctx)
-		return
+		return 0, false
 	}
 
 	var existingExpiry time.Time
@@ -358,27 +369,26 @@ func (e *Engine) createOffer(ctx context.Context, orderID, riderID uuid.UUID) {
 		`, orderID, existingExpiry)
 		_ = tx.Commit(ctx)
 		e.WakeSweeper()
-		return
+		return 0, false
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 500 * time.Millisecond, true
 	}
 
 	// Lock rider row FIRST so concurrent offer creation for the same rider serializes the pending-count check.
 	var activeCount, capacity int
 	if err := tx.QueryRow(ctx, `SELECT active_count, capacity FROM riders WHERE id = $1 FOR UPDATE`, riderID).Scan(&activeCount, &capacity); err != nil {
-		e.releaseJobRetry(ctx, orderID, 0)
-		return
+		return 0, true
 	}
 	var pendingCount int
 	if err := tx.QueryRow(ctx, `
 		SELECT count(*) FROM dispatch_offers
 		WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > NOW()
 	`, riderID).Scan(&pendingCount); err != nil {
-		e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-		return
+		return 500 * time.Millisecond, true
 	}
 	if activeCount >= capacity || pendingCount >= e.cfg.MaxPendingOffersPerRider {
-		_ = tx.Rollback(ctx)
-		e.releaseJobRetry(ctx, orderID, 0)
-		return
+		return 0, true
 	}
 
 	offerID := uuid.New()
@@ -388,13 +398,10 @@ func (e *Engine) createOffer(ctx context.Context, orderID, riderID uuid.UUID) {
 	`, offerID, orderID, riderID, offerTTLSecs); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			_ = tx.Rollback(ctx)
-			e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-			return
+			return 500 * time.Millisecond, true
 		}
 		e.logger.Error("dispatch_insert_offer_error", "order_id", orderID, "error", err)
-		e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-		return
+		return 500 * time.Millisecond, true
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -405,15 +412,14 @@ func (e *Engine) createOffer(ctx context.Context, orderID, riderID uuid.UUID) {
 		    updated_at = NOW()
 		WHERE order_id = $1
 	`, orderID, riderID, offerTTLSecs+1); err != nil {
-		e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-		return
+		return 500 * time.Millisecond, true
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		e.releaseJobRetry(ctx, orderID, 500*time.Millisecond)
-		return
+		return 500 * time.Millisecond, true
 	}
 	e.WakeSweeper()
+	return 0, false
 }
 
 func (e *Engine) releaseJobRetry(ctx context.Context, orderID uuid.UUID, delay time.Duration) {
