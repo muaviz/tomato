@@ -1,0 +1,19 @@
+# Environment files (never commit secrets)
+.env
+.env.*
+!.env.example
+
+# Go build outputs & test artifacts
+/server
+/sim
+*.exe
+*.out
+*.test
+coverage.txt
+coverage.html
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
