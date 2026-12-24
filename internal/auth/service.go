@@ -192,6 +192,7 @@ func (s *Service) Login(ctx context.Context, input *LoginInput) (*AuthOutput, er
 		LEFT JOIN riders r ON r.user_id = u.id
 		LEFT JOIN restaurants rest ON rest.owner_id = u.id
 		WHERE u.email = $1
+		ORDER BY rest.created_at ASC
 		LIMIT 1
 	`, email).Scan(&userID, &role, &hashPtr, &riderID, &restID)
 	if errors.Is(err, pgx.ErrNoRows) || hashPtr == nil {

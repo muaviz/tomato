@@ -8,6 +8,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/muaviz/tomato/internal/apierr"
 	"github.com/muaviz/tomato/internal/auth"
@@ -111,22 +112,16 @@ func (s *Service) CreateActors(ctx context.Context, input *ActorsInput) (*Actors
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Batch all inserts into a single round-trip so creating 100+ actors stays fast over remote Postgres (Neon).
 	// Riders intentionally start offline (nothing written to Redis until their first location ping).
+	batch := &pgx.Batch{}
 	for i := 0; i < b.Riders; i++ {
 		uid := uuid.New()
 		rid := uuid.New()
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO users (id, role, name) VALUES ($1, $2, $3)`,
-			uid, auth.RoleRider, fmt.Sprintf("eval-rider-%d", i+1),
-		); err != nil {
-			return nil, apierr.Internal("failed to create rider user")
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO riders (id, user_id, capacity, active_count) VALUES ($1, $2, $3, 0)`,
-			rid, uid, capacity,
-		); err != nil {
-			return nil, apierr.Internal("failed to create rider")
-		}
+		batch.Queue(`INSERT INTO users (id, role, name) VALUES ($1, $2, $3)`,
+			uid, auth.RoleRider, fmt.Sprintf("eval-rider-%d", i+1))
+		batch.Queue(`INSERT INTO riders (id, user_id, capacity, active_count) VALUES ($1, $2, $3, 0)`,
+			rid, uid, capacity)
 		tok, err := s.tokens.Sign(auth.Claims{UserID: uid, Role: auth.RoleRider, RiderID: &rid})
 		if err != nil {
 			return nil, apierr.Internal("failed to sign rider token")
@@ -138,18 +133,10 @@ func (s *Service) CreateActors(ctx context.Context, input *ActorsInput) (*Actors
 		uid := uuid.New()
 		restID := uuid.New()
 		name := fmt.Sprintf("eval-restaurant-%d", i+1)
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO users (id, role, name) VALUES ($1, $2, $3)`,
-			uid, auth.RoleRestaurant, name,
-		); err != nil {
-			return nil, apierr.Internal("failed to create restaurant user")
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO restaurants (id, owner_id, name, lat, lng) VALUES ($1, $2, $3, $4, $5)`,
-			restID, uid, name, lat, lng,
-		); err != nil {
-			return nil, apierr.Internal("failed to create restaurant")
-		}
+		batch.Queue(`INSERT INTO users (id, role, name) VALUES ($1, $2, $3)`,
+			uid, auth.RoleRestaurant, name)
+		batch.Queue(`INSERT INTO restaurants (id, owner_id, name, lat, lng) VALUES ($1, $2, $3, $4, $5)`,
+			restID, uid, name, lat, lng)
 		tok, err := s.tokens.Sign(auth.Claims{UserID: uid, Role: auth.RoleRestaurant, RestaurantID: &restID})
 		if err != nil {
 			return nil, apierr.Internal("failed to sign restaurant token")
@@ -159,17 +146,26 @@ func (s *Service) CreateActors(ctx context.Context, input *ActorsInput) (*Actors
 
 	for i := 0; i < b.Customers; i++ {
 		uid := uuid.New()
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO users (id, role, name) VALUES ($1, $2, $3)`,
-			uid, auth.RoleCustomer, fmt.Sprintf("eval-customer-%d", i+1),
-		); err != nil {
-			return nil, apierr.Internal("failed to create customer")
-		}
+		batch.Queue(`INSERT INTO users (id, role, name) VALUES ($1, $2, $3)`,
+			uid, auth.RoleCustomer, fmt.Sprintf("eval-customer-%d", i+1))
 		tok, err := s.tokens.Sign(auth.Claims{UserID: uid, Role: auth.RoleCustomer})
 		if err != nil {
 			return nil, apierr.Internal("failed to sign customer token")
 		}
 		customers = append(customers, SimpleActor{ID: uid.String(), Token: tok})
+	}
+
+	if batch.Len() > 0 {
+		br := tx.SendBatch(ctx, batch)
+		for i := 0; i < batch.Len(); i++ {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return nil, apierr.Internal("failed to create eval actors")
+			}
+		}
+		if err := br.Close(); err != nil {
+			return nil, apierr.Internal("failed to finalize eval actors batch")
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

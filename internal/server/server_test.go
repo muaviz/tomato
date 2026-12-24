@@ -289,4 +289,68 @@ func TestPhase1AuthAndEvalActors(t *testing.T) {
 			_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, c.ID)
 		}
 	})
+
+	// Eval actors with 0 counts must serialize [] rather than null.
+	emptyEv := doJSON(t, http.MethodPost, ts.URL+"/api/eval/actors",
+		`{"riders":0,"restaurants":0,"customers":0}`)
+	defer emptyEv.Body.Close()
+	if emptyEv.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(emptyEv.Body)
+		t.Fatalf("empty eval/actors = %d, body=%s", emptyEv.StatusCode, b)
+	}
+	var rawEv map[string]json.RawMessage
+	if err := json.NewDecoder(emptyEv.Body).Decode(&rawEv); err != nil {
+		t.Fatalf("decode empty eval: %v", err)
+	}
+	for _, k := range []string{"riders", "restaurants", "customers"} {
+		if strings.TrimSpace(string(rawEv[k])) != "[]" {
+			t.Fatalf("expected %s to be [], got %s", k, string(rawEv[k]))
+		}
+	}
+
+	// Partial near (lat without lng) must be rejected by schema validation.
+	badNear := doJSON(t, http.MethodPost, ts.URL+"/api/eval/actors",
+		`{"riders":1,"restaurants":0,"customers":0,"near":{"lat":12.97}}`)
+	defer badNear.Body.Close()
+	assertErrorEnvelope(t, badNear, http.StatusUnprocessableEntity, "VALIDATION_ERROR")
+
+	// Rider and restaurant registration flows.
+	stamp := time.Now().Format("20060102150405.000000000")
+	riderReg := doJSON(t, http.MethodPost, ts.URL+"/api/auth/register",
+		`{"email":"rider-`+stamp+`@test.local","password":"password123","role":"rider","capacity":4}`)
+	defer riderReg.Body.Close()
+	if riderReg.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(riderReg.Body)
+		t.Fatalf("rider register = %d, body=%s", riderReg.StatusCode, b)
+	}
+	var riderBody struct {
+		UserID  string `json:"user_id"`
+		RiderID string `json:"rider_id"`
+	}
+	_ = json.NewDecoder(riderReg.Body).Decode(&riderBody)
+	if riderBody.RiderID == "" {
+		t.Fatalf("expected rider_id in register response")
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, riderBody.UserID)
+	})
+
+	restReg := doJSON(t, http.MethodPost, ts.URL+"/api/auth/register",
+		`{"email":"rest-`+stamp+`@test.local","password":"password123","role":"restaurant","name":"Bistro","lat":12.97,"lng":77.59}`)
+	defer restReg.Body.Close()
+	if restReg.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(restReg.Body)
+		t.Fatalf("restaurant register = %d, body=%s", restReg.StatusCode, b)
+	}
+	var restBody struct {
+		UserID       string `json:"user_id"`
+		RestaurantID string `json:"restaurant_id"`
+	}
+	_ = json.NewDecoder(restReg.Body).Decode(&restBody)
+	if restBody.RestaurantID == "" {
+		t.Fatalf("expected restaurant_id in register response")
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, restBody.UserID)
+	})
 }

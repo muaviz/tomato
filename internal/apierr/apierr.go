@@ -3,9 +3,12 @@ package apierr
 import (
 	"encoding/json"
 	"net/http"
+	"sync"
 
 	"github.com/danielgtaylor/huma/v2"
 )
+
+var installHumaOnce sync.Once
 
 const (
 	CodeBadRequest            = "BAD_REQUEST"
@@ -76,29 +79,31 @@ func RateLimited(msg string) *APIError           { return New(http.StatusTooMany
 func Internal(msg string) *APIError              { return New(http.StatusInternalServerError, CodeInternalError, msg) }
 
 // InstallHuma overrides Huma's default RFC 9457 errors with APIError globally.
-// Call before registering any Huma routes.
+// Safe to call concurrently from tests; must run before registering Huma routes.
 func InstallHuma() {
-	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
-		code := statusCodeToErrCode(status)
-		var details []any
-		for _, err := range errs {
-			if err == nil {
-				continue
+	installHumaOnce.Do(func() {
+		huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
+			code := statusCodeToErrCode(status)
+			var details []any
+			for _, err := range errs {
+				if err == nil {
+					continue
+				}
+				if d, ok := err.(*huma.ErrorDetail); ok {
+					details = append(details, d)
+				} else {
+					details = append(details, err.Error())
+				}
 			}
-			if d, ok := err.(*huma.ErrorDetail); ok {
-				details = append(details, d)
-			} else {
-				details = append(details, err.Error())
+			if status >= 500 && msg == "" {
+				msg = "internal server error"
 			}
+			return New(status, code, msg, details...)
 		}
-		if status >= 500 && msg == "" {
-			msg = "internal server error"
+		huma.NewErrorWithContext = func(_ huma.Context, status int, msg string, errs ...error) huma.StatusError {
+			return huma.NewError(status, msg, errs...)
 		}
-		return New(status, code, msg, details...)
-	}
-	huma.NewErrorWithContext = func(_ huma.Context, status int, msg string, errs ...error) huma.StatusError {
-		return huma.NewError(status, msg, errs...)
-	}
+	})
 }
 
 func WriteJSON(w http.ResponseWriter, apiErr *APIError) {
