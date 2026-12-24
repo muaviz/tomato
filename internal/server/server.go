@@ -12,11 +12,13 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/muaviz/tomato/internal/apierr"
 	"github.com/muaviz/tomato/internal/auth"
 	"github.com/muaviz/tomato/internal/config"
 	"github.com/muaviz/tomato/internal/eval"
+	"github.com/muaviz/tomato/internal/locations"
 	"github.com/muaviz/tomato/internal/orders"
 	"github.com/muaviz/tomato/internal/payments"
 	"github.com/redis/go-redis/v9"
@@ -25,10 +27,11 @@ import (
 const maxBodyBytes = 1 << 20 // 1 MiB
 
 type Server struct {
-	Router   http.Handler
-	API      huma.API
-	Orders   *orders.Service
-	Payments *payments.WebhookHandler
+	Router    http.Handler
+	API       huma.API
+	Orders    *orders.Service
+	Payments  *payments.WebhookHandler
+	Locations *locations.Store
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
@@ -96,7 +99,15 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	evalSvc := eval.NewService(pool, tokens, cfg.EnableEvalHooks)
 	evalSvc.RegisterRoutes(api)
 
-	ordersSvc := orders.NewService(pool, authSvc, cfg.AvgRiderSpeedKMH, orders.Hooks{})
+	locStore := locations.NewStore(rdb, pool, authSvc, cfg.RiderOnlineTTL)
+	locStore.RegisterRoutes(api)
+
+	ordersSvc := orders.NewService(pool, authSvc, cfg.AvgRiderSpeedKMH, orders.Hooks{
+		GetRiderPos:  locStore.GetRiderPos,
+		OnRiderFreed: func(ctx context.Context, riderID, orderID uuid.UUID) {
+			locStore.RemoveActiveOrder(ctx, riderID, orderID)
+		},
+	})
 	ordersSvc.RegisterRoutes(api)
 
 	// Mount raw-body payment webhook directly on chi so exact request bytes are verified before parsing.
@@ -105,10 +116,11 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	payments.RegisterOpenAPI(api)
 
 	return &Server{
-		Router:   r,
-		API:      api,
-		Orders:   ordersSvc,
-		Payments: paymentsHandler,
+		Router:    r,
+		API:       api,
+		Orders:    ordersSvc,
+		Payments:  paymentsHandler,
+		Locations: locStore,
 	}
 }
 

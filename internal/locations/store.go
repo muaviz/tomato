@@ -1,0 +1,311 @@
+package locations
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/muaviz/tomato/internal/apierr"
+	"github.com/muaviz/tomato/internal/auth"
+	"github.com/muaviz/tomato/internal/orders"
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	KeyRidersGeo      = "riders:geo"
+	activeOrdersTTL   = 24 * time.Hour
+	stalePruneLuaCode = `if redis.call("EXISTS", KEYS[2]) == 0 then return redis.call("ZREM", KEYS[1], ARGV[1]) end return 0`
+)
+
+var stalePruneScript = redis.NewScript(stalePruneLuaCode)
+
+type NearbyRider struct {
+	RiderID    uuid.UUID
+	DistanceKM float64
+}
+
+type LocationEvent struct {
+	Type    string  `json:"type"`
+	RiderID string  `json:"rider_id"`
+	Lat     float64 `json:"lat"`
+	Lng     float64 `json:"lng"`
+	TS      string  `json:"ts"`
+}
+
+type Store struct {
+	rdb       *redis.Client
+	pool      *pgxpool.Pool
+	authSvc   *auth.Service
+	onlineTTL time.Duration
+}
+
+func NewStore(rdb *redis.Client, pool *pgxpool.Pool, authSvc *auth.Service, onlineTTL time.Duration) *Store {
+	return &Store{
+		rdb:       rdb,
+		pool:      pool,
+		authSvc:   authSvc,
+		onlineTTL: onlineTTL,
+	}
+}
+
+func OnlineKey(riderID string) string       { return "rider:online:" + riderID }
+func PosKey(riderID string) string          { return "rider:pos:" + riderID }
+func ActiveOrdersKey(riderID string) string { return "rider:active_orders:" + riderID }
+func OrderChannel(orderID string) string    { return "order:" + orderID + ":events" }
+
+type LocationInput struct {
+	Authorization string `header:"Authorization"`
+	ID            string `path:"id"`
+	Body          struct {
+		Lat *float64 `json:"lat"`
+		Lng *float64 `json:"lng"`
+		_   struct{} `additionalProperties:"true"`
+	}
+}
+
+type LocationOutput struct {
+	Body struct {
+		OK               bool    `json:"ok"`
+		RiderID          string  `json:"rider_id"`
+		Lat              float64 `json:"lat"`
+		Lng              float64 `json:"lng"`
+		UpdatedAt        string  `json:"updated_at"`
+		OnlineTTLSeconds int     `json:"online_ttl_seconds"`
+	}
+}
+
+func (s *Store) RegisterRoutes(api huma.API) {
+	huma.Register(api, huma.Operation{
+		OperationID: "riders-update-location",
+		Method:      http.MethodPost,
+		Path:        "/api/riders/{id}/location",
+		Summary:     "Ingest a rider location ping (writes to Redis GEO + 60s TTL, zero Postgres writes)",
+		Tags:        []string{"Riders"},
+		Security:    []map[string][]string{{"bearerAuth": {}}},
+	}, s.UpdateLocation)
+}
+
+func (s *Store) UpdateLocation(ctx context.Context, input *LocationInput) (*LocationOutput, error) {
+	claims, err := s.authSvc.AuthenticateHeader(input.Authorization)
+	if err != nil {
+		return nil, err
+	}
+	riderID, err := uuid.Parse(strings.TrimSpace(input.ID))
+	if err != nil {
+		return nil, apierr.BadRequest("rider id must be a valid UUID")
+	}
+
+	isAdmin := claims.Role == auth.RoleAdmin
+	isMatchingRider := claims.Role == auth.RoleRider && claims.RiderID != nil && *claims.RiderID == riderID
+	if !isAdmin && !isMatchingRider {
+		return nil, apierr.Forbidden("you can only update your own rider location")
+	}
+
+	if input.Body.Lat == nil || input.Body.Lng == nil || !ValidCoords(*input.Body.Lat, *input.Body.Lng) {
+		return nil, apierr.InvalidCoordinates("lat must be in [-90,90] and lng in [-180,180]")
+	}
+
+	// Rider JWT proves existence with zero DB hit on the 5s hot path; verify for admin to avoid phantom GEO members.
+	if isAdmin {
+		var exists int
+		if err := s.pool.QueryRow(ctx, `SELECT 1 FROM riders WHERE id = $1`, riderID).Scan(&exists); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, apierr.NotFound("rider not found")
+			}
+			return nil, apierr.Internal("failed to verify rider")
+		}
+	}
+
+	ts, err := s.Ping(ctx, riderID, *input.Body.Lat, *input.Body.Lng)
+	if err != nil {
+		return nil, apierr.Internal("failed to store rider location")
+	}
+
+	out := &LocationOutput{}
+	out.Body.OK = true
+	out.Body.RiderID = riderID.String()
+	out.Body.Lat = *input.Body.Lat
+	out.Body.Lng = *input.Body.Lng
+	out.Body.UpdatedAt = ts
+	out.Body.OnlineTTLSeconds = int(s.onlineTTL.Seconds())
+	return out, nil
+}
+
+// Ping writes the rider's location in a single Redis pipeline (zero Postgres writes)
+// and publishes slim location_update events to any active orders assigned to this rider.
+func (s *Store) Ping(ctx context.Context, riderID uuid.UUID, lat, lng float64) (string, error) {
+	idStr := riderID.String()
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	activeKey := ActiveOrdersKey(idStr)
+
+	pipe := s.rdb.Pipeline()
+	pipe.GeoAdd(ctx, KeyRidersGeo, &redis.GeoLocation{
+		Name:      idStr,
+		Longitude: lng, // Redis GEO uses (lng, lat) order.
+		Latitude:  lat,
+	})
+	pipe.Set(ctx, OnlineKey(idStr), "1", s.onlineTTL)
+	pipe.HSet(ctx, PosKey(idStr),
+		"lat", strconv.FormatFloat(lat, 'f', -1, 64),
+		"lng", strconv.FormatFloat(lng, 'f', -1, 64),
+		"ts", ts,
+	)
+	pipe.Expire(ctx, PosKey(idStr), s.onlineTTL)
+	activeCmd := pipe.SMembers(ctx, activeKey)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return "", err
+	}
+
+	orderIDs := activeCmd.Val()
+	if len(orderIDs) > 0 {
+		payload, err := json.Marshal(LocationEvent{
+			Type:    "location_update",
+			RiderID: idStr,
+			Lat:     lat,
+			Lng:     lng,
+			TS:      ts,
+		})
+		if err == nil {
+			pubPipe := s.rdb.Pipeline()
+			for _, oid := range orderIDs {
+				pubPipe.Publish(ctx, OrderChannel(oid), payload)
+			}
+			_, _ = pubPipe.Exec(ctx)
+		}
+	}
+	return ts, nil
+}
+
+// FindNearbyOnline returns online riders within radiusKM ordered by distance ascending,
+// and atomically prunes any stale GEO members whose presence key has expired.
+func (s *Store) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float64, count int) ([]NearbyRider, error) {
+	locs, err := s.rdb.GeoSearchLocation(ctx, KeyRidersGeo, &redis.GeoSearchLocationQuery{
+		GeoSearchQuery: redis.GeoSearchQuery{
+			Longitude:  lng,
+			Latitude:   lat,
+			Radius:     radiusKM,
+			RadiusUnit: "km",
+			Sort:       "ASC",
+			Count:      count,
+		},
+		WithDist: true,
+	}).Result()
+	if err != nil {
+		return nil, fmt.Errorf("geosearch: %w", err)
+	}
+	if len(locs) == 0 {
+		return make([]NearbyRider, 0), nil
+	}
+
+	keys := make([]string, len(locs))
+	for i, l := range locs {
+		keys[i] = OnlineKey(l.Name)
+	}
+	onlineVals, err := s.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("mget online keys: %w", err)
+	}
+
+	results := make([]NearbyRider, 0, len(locs))
+	for i, l := range locs {
+		if onlineVals[i] == nil {
+			// Atomic Lua prune so a rider who pings between MGET and ZREM is never evicted.
+			_ = stalePruneScript.Run(ctx, s.rdb, []string{KeyRidersGeo, OnlineKey(l.Name)}, l.Name).Err()
+			continue
+		}
+		rid, err := uuid.Parse(l.Name)
+		if err != nil {
+			continue
+		}
+		results = append(results, NearbyRider{RiderID: rid, DistanceKM: l.Dist})
+	}
+	return results, nil
+}
+
+func (s *Store) GetRiderPos(ctx context.Context, riderID uuid.UUID) (*orders.RiderLocationDTO, bool) {
+	vals, err := s.rdb.HMGet(ctx, PosKey(riderID.String()), "lat", "lng", "ts").Result()
+	if err != nil || len(vals) != 3 || vals[0] == nil || vals[1] == nil || vals[2] == nil {
+		return nil, false
+	}
+	latStr, ok1 := vals[0].(string)
+	lngStr, ok2 := vals[1].(string)
+	tsStr, ok3 := vals[2].(string)
+	if !ok1 || !ok2 || !ok3 {
+		return nil, false
+	}
+	lat, err1 := strconv.ParseFloat(latStr, 64)
+	lng, err2 := strconv.ParseFloat(lngStr, 64)
+	if err1 != nil || err2 != nil {
+		return nil, false
+	}
+	return &orders.RiderLocationDTO{Lat: lat, Lng: lng, UpdatedAt: tsStr}, true
+}
+
+func (s *Store) AddActiveOrder(ctx context.Context, riderID, orderID uuid.UUID) {
+	key := ActiveOrdersKey(riderID.String())
+	pipe := s.rdb.Pipeline()
+	pipe.SAdd(ctx, key, orderID.String())
+	pipe.Expire(ctx, key, activeOrdersTTL)
+	_, _ = pipe.Exec(ctx)
+}
+
+func (s *Store) RemoveActiveOrder(ctx context.Context, riderID, orderID uuid.UUID) {
+	_ = s.rdb.SRem(ctx, ActiveOrdersKey(riderID.String()), orderID.String()).Err()
+}
+
+func (s *Store) Publish(ctx context.Context, orderID string, payload []byte) {
+	_ = s.rdb.Publish(ctx, OrderChannel(orderID), payload).Err()
+}
+
+// ReconcileActiveOrders rebuilds rider:active_orders:* from Postgres once at startup
+// so a Redis restart does not silence live tracking for in-flight orders.
+func (s *Store) ReconcileActiveOrders(ctx context.Context) error {
+	rows, err := s.pool.Query(ctx, `
+		SELECT assigned_rider_id, id
+		FROM orders
+		WHERE assigned_rider_id IS NOT NULL AND status IN ('READY', 'PICKED_UP')
+	`)
+	if err != nil {
+		return fmt.Errorf("query active orders: %w", err)
+	}
+	defer rows.Close()
+
+	pipe := s.rdb.Pipeline()
+	count := 0
+	for rows.Next() {
+		var rid, oid uuid.UUID
+		if err := rows.Scan(&rid, &oid); err != nil {
+			return fmt.Errorf("scan active order: %w", err)
+		}
+		key := ActiveOrdersKey(rid.String())
+		pipe.SAdd(ctx, key, oid.String())
+		pipe.Expire(ctx, key, activeOrdersTTL)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count > 0 {
+		if _, err := pipe.Exec(ctx); err != nil {
+			return fmt.Errorf("reconcile redis active orders: %w", err)
+		}
+	}
+	return nil
+}
+
+func ValidCoords(lat, lng float64) bool {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
+		return false
+	}
+	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
+}

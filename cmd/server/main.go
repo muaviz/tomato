@@ -63,6 +63,9 @@ func main() {
 	}
 
 	srv := server.New(cfg, pool, rdb, logger)
+	if err := srv.Locations.ReconcileActiveOrders(ctx); err != nil {
+		logger.Error("reconcile_active_orders_failed", "error", err)
+	}
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Router,
