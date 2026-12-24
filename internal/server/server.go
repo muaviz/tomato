@@ -17,14 +17,18 @@ import (
 	"github.com/muaviz/tomato/internal/auth"
 	"github.com/muaviz/tomato/internal/config"
 	"github.com/muaviz/tomato/internal/eval"
+	"github.com/muaviz/tomato/internal/orders"
+	"github.com/muaviz/tomato/internal/payments"
 	"github.com/redis/go-redis/v9"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
 
 type Server struct {
-	Router http.Handler
-	API    huma.API
+	Router   http.Handler
+	API      huma.API
+	Orders   *orders.Service
+	Payments *payments.WebhookHandler
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
@@ -92,7 +96,20 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	evalSvc := eval.NewService(pool, tokens, cfg.EnableEvalHooks)
 	evalSvc.RegisterRoutes(api)
 
-	return &Server{Router: r, API: api}
+	ordersSvc := orders.NewService(pool, authSvc, cfg.AvgRiderSpeedKMH, orders.Hooks{})
+	ordersSvc.RegisterRoutes(api)
+
+	// Mount raw-body payment webhook directly on chi so exact request bytes are verified before parsing.
+	paymentsHandler := payments.NewWebhookHandler(pool, cfg.PaymentWebhookSecret, cfg.WebhookTolerance, nil)
+	r.Post("/api/payments/webhook", paymentsHandler.ServeHTTP)
+	payments.RegisterOpenAPI(api)
+
+	return &Server{
+		Router:   r,
+		API:      api,
+		Orders:   ordersSvc,
+		Payments: paymentsHandler,
+	}
 }
 
 type statusRecorder struct {
