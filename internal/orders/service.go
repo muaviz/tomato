@@ -123,7 +123,7 @@ type CreateOrderInput struct {
 
 type CreateOrderOutput struct {
 	Status             int
-	IdempotentReplayed string `header:"Idempotent-Replayed,omitempty"`
+	IdempotentReplayed string `header:"Idempotent-Replayed"`
 	Body               OrderDTO
 }
 
@@ -373,6 +373,11 @@ func (s *Service) Get(ctx context.Context, input *GetOrderInput) (*OrderOutput, 
 		return nil, apierr.Forbidden("you do not have access to this order")
 	}
 
+	s.enrichOrder(ctx, &dto, expiredOffers)
+	return &OrderOutput{Body: dto}, nil
+}
+
+func (s *Service) enrichOrder(ctx context.Context, dto *OrderDTO, expiredOffers int) {
 	var riderPos *RiderLocationDTO
 	hasRider := dto.AssignedRiderID != nil
 	if hasRider && s.hooks.GetRiderPos != nil {
@@ -403,8 +408,6 @@ func (s *Service) Get(ctx context.Context, input *GetOrderInput) (*OrderOutput, 
 		AvgSpeedKMH:   s.avgSpeedKMH,
 		Now:           time.Now().UTC(),
 	})
-
-	return &OrderOutput{Body: dto}, nil
 }
 
 func (s *Service) UpdateStatus(ctx context.Context, input *UpdateStatusInput) (*OrderOutput, error) {
@@ -584,23 +587,7 @@ func (s *Service) UpdateStatus(ctx context.Context, input *UpdateStatusInput) (*
 	if err != nil {
 		return nil, err
 	}
-	dto.DelayReason = ClassifyDelay(DelayInput{
-		Status:        dto.Status,
-		HasRider:      dto.AssignedRiderID != nil,
-		PlacedAt:      dto.PlacedAt,
-		AcceptedAt:    dto.AcceptedAt,
-		ReadyAt:       dto.ReadyAt,
-		AssignedAt:    dto.AssignedAt,
-		PickedUpAt:    dto.PickedUpAt,
-		DeliveredAt:   dto.DeliveredAt,
-		ExpiredOffers: expiredOffers,
-		PickupLat:     dto.Pickup.Lat,
-		PickupLng:     dto.Pickup.Lng,
-		DropoffLat:    dto.Dropoff.Lat,
-		DropoffLng:    dto.Dropoff.Lng,
-		AvgSpeedKMH:   s.avgSpeedKMH,
-		Now:           time.Now().UTC(),
-	})
+	s.enrichOrder(ctx, &dto, expiredOffers)
 	return &OrderOutput{Body: dto}, nil
 }
 
@@ -648,7 +635,9 @@ func (s *Service) loadOrder(ctx context.Context, orderID uuid.UUID) (OrderDTO, u
 	}
 	dto.Items = make([]ItemDTO, 0)
 	if len(itemsRaw) > 0 {
-		_ = json.Unmarshal(itemsRaw, &dto.Items)
+		if err := json.Unmarshal(itemsRaw, &dto.Items); err != nil {
+			return OrderDTO{}, uuid.Nil, 0, apierr.Internal("failed to decode order items")
+		}
 	}
 	return dto, restOwnerID, expiredOffers, nil
 }

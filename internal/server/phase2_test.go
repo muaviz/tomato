@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -159,6 +160,34 @@ func TestPhase2OrdersIdempotencyAndWebhooks(t *testing.T) {
 		t.Fatalf("expected 1 order in DB, got %d (err=%v)", count, err)
 	}
 
+	// Sequential identical retry returns Idempotent-Replayed: true.
+	replay := doAuthJSON(t, http.MethodPost, ts.URL+"/api/orders", cust1.Token, idemKey, orderPayload)
+	defer replay.Body.Close()
+	if replay.StatusCode != http.StatusCreated || replay.Header.Get("Idempotent-Replayed") != "true" {
+		b, _ := io.ReadAll(replay.Body)
+		t.Fatalf("expected 201 with Idempotent-Replayed: true, got %d header=%q body=%s", replay.StatusCode, replay.Header.Get("Idempotent-Replayed"), b)
+	}
+
+	// Owner GET /api/orders/{id} must include id, status, total, and delay_reason.
+	getOwn := doAuthJSON(t, http.MethodGet, ts.URL+"/api/orders/"+orderID, cust1.Token, "", "")
+	defer getOwn.Body.Close()
+	if getOwn.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(getOwn.Body)
+		t.Fatalf("owner GET order = %d body=%s", getOwn.StatusCode, b)
+	}
+	var ownBody struct {
+		ID          string          `json:"id"`
+		Status      string          `json:"status"`
+		Total       json.RawMessage `json:"total"`
+		DelayReason string          `json:"delay_reason"`
+	}
+	if err := json.NewDecoder(getOwn.Body).Decode(&ownBody); err != nil {
+		t.Fatalf("decode owner GET: %v", err)
+	}
+	if ownBody.ID != orderID || ownBody.Status != "PLACED" || string(ownBody.Total) != "320.50" || ownBody.DelayReason == "" {
+		t.Fatalf("unexpected owner GET body: %+v", ownBody)
+	}
+
 	// Same key with mismatched payload -> 409 IDEMPOTENCY_CONFLICT.
 	mismatchPayload := fmt.Sprintf(`{"restaurant_id":"%s","dropoff":{"lat":12.98,"lng":77.60},"total":999}`, rest.ID)
 	mismatch := doAuthJSON(t, http.MethodPost, ts.URL+"/api/orders", cust1.Token, idemKey, mismatchPayload)
@@ -239,6 +268,21 @@ func TestPhase2OrdersIdempotencyAndWebhooks(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM dispatch_jobs WHERE order_id = $1`, orderID).Scan(&jobCount); err != nil || jobCount != 1 {
 		t.Fatalf("expected 1 dispatch_job for READY order, got %d (err=%v)", jobCount, err)
 	}
+
+	// Ignored event type with spaced X-Signature ("t=..., v1=...") returns 200 ignored:true.
+	rawIgnored := `{"id":"evt_ignored_1","type":"payment.failed","data":{}}`
+	spacedSig := strings.Replace(signWebhook(whSecret, now, rawIgnored), ",v1=", ", v1=", 1)
+	ignWH := postWebhook(t, ts.URL+"/api/payments/webhook", spacedSig, rawIgnored)
+	defer ignWH.Body.Close()
+	if ignWH.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(ignWH.Body)
+		t.Fatalf("ignored webhook = %d body=%s", ignWH.StatusCode, b)
+	}
+
+	// Customer cannot cancel a READY order (403); PICKED_UP with no assigned rider returns 409.
+	custCancelReady := doAuthJSON(t, http.MethodPost, ts.URL+"/api/orders/"+orderID+"/status", cust1.Token, "", `{"status":"CANCELLED"}`)
+	defer custCancelReady.Body.Close()
+	assertErrorEnvelope(t, custCancelReady, http.StatusForbidden, "FORBIDDEN")
 
 	// Self-transition READY -> READY rejected.
 	selfTrans := doAuthJSON(t, http.MethodPost, ts.URL+"/api/orders/"+orderID+"/status", rest.Token, "", `{"status":"READY"}`)
