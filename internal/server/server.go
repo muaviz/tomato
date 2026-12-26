@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -45,10 +46,12 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
+	r.Use(requestIDHeaderMiddleware)
 	r.Use(accessLogger(logger))
 	r.Use(jsonRecoverer(logger))
 	r.Use(corsMiddleware(cfg.CORSOrigins))
 	r.Use(bodyLimitMiddleware(maxBodyBytes))
+	r.Use(nonSSETimeoutMiddleware(15 * time.Second))
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		apierr.WriteJSON(w, apierr.NotFound("route not found"))
@@ -105,7 +108,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	evalSvc := eval.NewService(pool, tokens, cfg.EnableEvalHooks)
 	evalSvc.RegisterRoutes(api)
 
-	locStore := locations.NewStore(rdb, pool, authSvc, cfg.RiderOnlineTTL)
+	locStore := locations.NewStore(rdb, pool, authSvc, cfg.RiderOnlineTTL, logger)
 	locStore.RegisterRoutes(api)
 
 	publishStatus := func(ctx context.Context, ev orders.StatusEvent) {
@@ -243,6 +246,29 @@ func corsMiddleware(origin string) func(http.Handler) http.Handler {
 				return
 			}
 			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func requestIDHeaderMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := middleware.GetReqID(r.Context()); id != "" {
+			w.Header().Set("X-Request-ID", id)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func nonSSETimeoutMiddleware(timeout time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/track") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

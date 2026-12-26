@@ -150,21 +150,23 @@ func (s *Service) Ask(ctx context.Context, input *AskInput) (*AskOutput, error) 
 			ctx,
 			orderIDStr,
 			question,
-			snap.Status,
-			snap.DelayReason,
-			func(toolCtx context.Context) (map[string]any, error) {
-				// Re-check authorization inside the tool itself.
+			func(toolCtx context.Context) (map[string]any, string, string, error) {
+				// Re-check authorization inside the tool itself and keep response aligned with fresh facts.
 				fresh, err := s.getOrderSnapshot(toolCtx, claims, orderID)
 				if err != nil {
-					return nil, err
+					return nil, "", "", err
 				}
-				return snapshotToFacts(fresh), nil
+				snap = fresh
+				facts = snapshotToFacts(fresh)
+				statusStr = fresh.Status
+				return facts, fresh.Status, fresh.DelayReason, nil
 			},
 		)
 		if llmErr == nil {
 			answer = llmAnswer
 			source = "gemini"
 		} else {
+			answer = buildFallbackAnswer(snap)
 			s.logger.Warn("support_gemini_fallback", "order_id", orderIDStr, "error", llmErr)
 		}
 	}

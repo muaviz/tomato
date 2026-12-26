@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -48,14 +49,16 @@ type Store struct {
 	pool      *pgxpool.Pool
 	authSvc   *auth.Service
 	onlineTTL time.Duration
+	logger    *slog.Logger
 }
 
-func NewStore(rdb *redis.Client, pool *pgxpool.Pool, authSvc *auth.Service, onlineTTL time.Duration) *Store {
+func NewStore(rdb *redis.Client, pool *pgxpool.Pool, authSvc *auth.Service, onlineTTL time.Duration, logger *slog.Logger) *Store {
 	return &Store{
 		rdb:       rdb,
 		pool:      pool,
 		authSvc:   authSvc,
 		onlineTTL: onlineTTL,
+		logger:    logger,
 	}
 }
 
@@ -266,15 +269,21 @@ func (s *Store) AddActiveOrder(ctx context.Context, riderID, orderID uuid.UUID) 
 	pipe := s.rdb.Pipeline()
 	pipe.SAdd(ctx, key, orderID.String())
 	pipe.Expire(ctx, key, activeOrdersTTL)
-	_, _ = pipe.Exec(ctx)
+	if _, err := pipe.Exec(ctx); err != nil && s.logger != nil {
+		s.logger.Warn("redis_add_active_order_failed", "rider_id", riderID, "order_id", orderID, "error", err)
+	}
 }
 
 func (s *Store) RemoveActiveOrder(ctx context.Context, riderID, orderID uuid.UUID) {
-	_ = s.rdb.SRem(ctx, ActiveOrdersKey(riderID.String()), orderID.String()).Err()
+	if err := s.rdb.SRem(ctx, ActiveOrdersKey(riderID.String()), orderID.String()).Err(); err != nil && s.logger != nil {
+		s.logger.Warn("redis_remove_active_order_failed", "rider_id", riderID, "order_id", orderID, "error", err)
+	}
 }
 
 func (s *Store) Publish(ctx context.Context, orderID string, payload []byte) {
-	_ = s.rdb.Publish(ctx, OrderChannel(orderID), payload).Err()
+	if err := s.rdb.Publish(ctx, OrderChannel(orderID), payload).Err(); err != nil && s.logger != nil {
+		s.logger.Warn("redis_publish_failed", "order_id", orderID, "error", err)
+	}
 }
 
 // ReconcileActiveOrders rebuilds rider:active_orders:* from Postgres once at startup

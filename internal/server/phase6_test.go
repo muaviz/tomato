@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/muaviz/tomato/internal/auth"
 	"github.com/muaviz/tomato/internal/config"
 	"github.com/muaviz/tomato/internal/db"
 	"github.com/muaviz/tomato/internal/server"
@@ -61,9 +63,11 @@ func setupSupportTestServer(t *testing.T, geminiURL, geminiKey string) (*httptes
 }
 
 func TestPhase6AISupportToolCallsAndFallbacks(t *testing.T) {
-	var mode atomic.Int32 // 0=ok, 1=hallucinate, 2=skip_tool, 3=http500
+	var mode atomic.Int32 // 0=ok, 1=hallucinate_status, 2=skip_tool, 3=http500, 4=wrong_delay, 5=transition_during_turn1
 	var geminiCalls atomic.Int32
 	var turn atomic.Int32
+	var sawThoughtSig atomic.Bool
+	var onTurn1 func()
 
 	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		geminiCalls.Add(1)
@@ -73,6 +77,7 @@ func TestPhase6AISupportToolCallsAndFallbacks(t *testing.T) {
 		if r.URL.Query().Get("key") != "" {
 			t.Errorf("must not pass API key in query string")
 		}
+		reqBody, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		switch mode.Load() {
 		case 3:
@@ -84,14 +89,25 @@ func TestPhase6AISupportToolCallsAndFallbacks(t *testing.T) {
 			return
 		}
 		if turn.Add(1) == 1 {
-			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_order_status","args":{"order_id":"00000000-0000-0000-0000-000000000000"}}}]}}]}`))
+			if mode.Load() == 5 && onTurn1 != nil {
+				onTurn1()
+			}
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig-abc-123","functionCall":{"name":"get_order_status","args":{"order_id":"00000000-0000-0000-0000-000000000000"}}}]}}]}`))
 			return
 		}
-		if mode.Load() == 1 {
+		if strings.Contains(string(reqBody), `"thoughtSignature":"sig-abc-123"`) {
+			sawThoughtSig.Store(true)
+		}
+		switch mode.Load() {
+		case 1:
 			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is delivered!\",\"reported_status\":\"DELIVERED\",\"reported_delay_reason\":\"ON_TIME\"}"}]}}]}`))
-			return
+		case 4:
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is READY and on time.\",\"reported_status\":\"READY\",\"reported_delay_reason\":\"ON_TIME\"}"}]}}]}`))
+		case 5:
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is now PICKED_UP and on the way!\",\"reported_status\":\"PICKED_UP\",\"reported_delay_reason\":\"ON_TIME\"}"}]}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is READY and not yet DELIVERED. We are matching a rider.\",\"reported_status\":\"READY\",\"reported_delay_reason\":\"WAITING_FOR_RIDER\"}"}]}}]}`))
 		}
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is READY and not yet DELIVERED. We are matching a rider.\",\"reported_status\":\"READY\",\"reported_delay_reason\":\"WAITING_FOR_RIDER\"}"}]}}]}`))
 	}))
 	defer mockGemini.Close()
 
@@ -173,9 +189,25 @@ func TestPhase6AISupportToolCallsAndFallbacks(t *testing.T) {
 	if okResp.StatusCode != http.StatusOK || okBody.Source != "gemini" || okBody.Status != "READY" || okBody.DelayReason != "WAITING_FOR_RIDER" || okBody.OrderID != orderID {
 		t.Fatalf("unexpected gemini response: %d %+v", okResp.StatusCode, okBody)
 	}
+	if !sawThoughtSig.Load() {
+		t.Fatalf("expected Turn 2 request to echo thoughtSignature from Turn 1")
+	}
 
-	// Hallucinated status -> rejected by grounding guard -> deterministic fallback.
-	for _, m := range []int32{1, 2, 3} {
+	// Admin must supply order_id; invalid order_id returns 400.
+	adminTok, err := auth.NewTokenManager(strings.Repeat("test-jwt-secret-", 3), config.Defaults().JWTTTL).Sign(auth.Claims{UserID: uuid.New(), Role: auth.RoleAdmin})
+	if err != nil {
+		t.Fatalf("sign admin token: %v", err)
+	}
+	adminMissing := doAuthJSON(t, http.MethodPost, ts.URL+"/api/support/ask", adminTok, "", `{"question":"where is the order?"}`)
+	defer adminMissing.Body.Close()
+	assertErrorEnvelope(t, adminMissing, http.StatusBadRequest, "BAD_REQUEST")
+
+	badID := doAuthJSON(t, http.MethodPost, ts.URL+"/api/support/ask", cust1.Token, "", `{"order_id":"not-a-uuid","question":"status?"}`)
+	defer badID.Body.Close()
+	assertErrorEnvelope(t, badID, http.StatusBadRequest, "BAD_REQUEST")
+
+	// Hallucinated status, skipped tool, HTTP 500, and delay_reason-only mismatch -> fallback.
+	for _, m := range []int32{1, 2, 3, 4} {
 		mode.Store(m)
 		turn.Store(0)
 		fb := doAuthJSON(t, http.MethodPost, ts.URL+"/api/support/ask", cust1.Token, "",
@@ -206,5 +238,25 @@ func TestPhase6AISupportToolCallsAndFallbacks(t *testing.T) {
 	_ = json.NewDecoder(noKeyResp.Body).Decode(&nkBody)
 	if noKeyResp.StatusCode != http.StatusOK || nkBody.Source != "fallback" || nkBody.Status != "READY" {
 		t.Fatalf("expected no-key fallback, got %d %+v", noKeyResp.StatusCode, nkBody)
+	}
+
+	// Order transitions READY -> PICKED_UP mid-request (during Gemini Turn 1):
+	// Turn-2 grounding MUST validate against the fresh tool snapshot, not the stale pre-LLM snapshot.
+	onTurn1 = func() {
+		_, _ = pool.Exec(bg, `UPDATE orders SET status = 'PICKED_UP', assigned_rider_id = $2, assigned_at = NOW(), picked_up_at = NOW() WHERE id = $1`, orderID, r1.ID)
+	}
+	mode.Store(5)
+	turn.Store(0)
+	raceResp := doAuthJSON(t, http.MethodPost, ts.URL+"/api/support/ask", adminTok, "",
+		fmt.Sprintf(`{"order_id":"%s","question":"where is this order?"}`, orderID))
+	defer raceResp.Body.Close()
+	var raceBody struct {
+		Status      string `json:"status"`
+		DelayReason string `json:"delay_reason"`
+		Source      string `json:"source"`
+	}
+	_ = json.NewDecoder(raceResp.Body).Decode(&raceBody)
+	if raceResp.StatusCode != http.StatusOK || raceBody.Source != "gemini" || raceBody.Status != "PICKED_UP" || raceBody.DelayReason != "ON_TIME" {
+		t.Fatalf("expected fresh-snapshot gemini response after mid-flight transition, got %d %+v", raceResp.StatusCode, raceBody)
 	}
 }

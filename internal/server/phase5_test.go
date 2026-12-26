@@ -226,14 +226,28 @@ func TestPhase5SSETrackingETAAndHeartbeat(t *testing.T) {
 	sse2Cancel()
 	_ = resp2.Body.Close()
 
-	// 4. Rider pings new location -> live location_update with recalculated eta_minutes.
+	// 4. Spurious location_update from a different rider is ignored; real rider ping updates ETA.
+	bogusPayload, _ := json.Marshal(locations.LocationEvent{
+		Type:    "location_update",
+		RiderID: "00000000-0000-0000-0000-000000000099",
+		Lat:     10.0,
+		Lng:     70.0,
+		TS:      time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	srv.Locations.Publish(bg, orderID, bogusPayload)
+
 	p2 := doAuthJSON(t, http.MethodPost, ts.URL+"/api/riders/"+r1.ID+"/location", r1.Token, "", `{"lat":12.9750,"lng":77.5980}`)
 	p2.Body.Close()
 	var gotLoc bool
 	for i := 0; i < 6 && !gotLoc; i++ {
 		f := readSSEFrame(t, br, 3*time.Second)
-		if f.Event == "location_update" && strings.Contains(f.Data, `"eta_minutes":`) {
-			gotLoc = true
+		if f.Event == "location_update" {
+			if strings.Contains(f.Data, "00000000-0000-0000-0000-000000000099") {
+				t.Fatalf("stream must ignore location_update from unassigned rider: %s", f.Data)
+			}
+			if strings.Contains(f.Data, `"eta_minutes":`) {
+				gotLoc = true
+			}
 		}
 	}
 	if !gotLoc {

@@ -134,8 +134,8 @@ func TestPhase1HealthDocsAndErrors(t *testing.T) {
 
 	resp := doJSON(t, http.MethodGet, ts.URL+"/healthz", "")
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/healthz = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Request-ID") == "" {
+		t.Fatalf("/healthz = %d X-Request-ID=%q", resp.StatusCode, resp.Header.Get("X-Request-ID"))
 	}
 
 	resp2 := doJSON(t, http.MethodGet, ts.URL+"/readyz", "")

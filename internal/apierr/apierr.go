@@ -29,6 +29,7 @@ const (
 	CodeOfferNotPending       = "OFFER_NOT_PENDING"
 	CodeRiderAtCapacity       = "RIDER_AT_CAPACITY"
 	CodePaymentAmountMismatch = "PAYMENT_AMOUNT_MISMATCH"
+	CodePayloadTooLarge       = "PAYLOAD_TOO_LARGE"
 	CodeRateLimited           = "RATE_LIMITED"
 	CodeInternalError         = "INTERNAL_ERROR"
 )

@@ -56,6 +56,11 @@ type webhookPayload struct {
 func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apierr.WriteJSON(w, apierr.New(http.StatusRequestEntityTooLarge, apierr.CodePayloadTooLarge, "request body exceeds 1 MiB limit"))
+			return
+		}
 		apierr.WriteJSON(w, apierr.BadRequest("failed to read request body"))
 		return
 	}
@@ -188,7 +193,9 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.onStatusChange != nil {
-		h.onStatusChange(ctx, orders.StatusEvent{
+		postCtx, postCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer postCancel()
+		h.onStatusChange(postCtx, orders.StatusEvent{
 			OrderID: orderID.String(),
 			Status:  orders.StatusAccepted,
 			TS:      time.Now().UTC(),

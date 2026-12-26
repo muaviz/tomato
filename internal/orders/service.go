@@ -563,11 +563,14 @@ func (s *Service) UpdateStatus(ctx context.Context, input *UpdateStatusInput) (*
 		return nil, apierr.Internal("failed to commit status transition")
 	}
 
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer postCancel()
+
 	if target == StatusReady && s.hooks.OnReady != nil {
 		s.hooks.OnReady()
 	}
 	if freedRider != nil && s.hooks.OnRiderFreed != nil {
-		s.hooks.OnRiderFreed(ctx, *freedRider, orderID)
+		s.hooks.OnRiderFreed(postCtx, *freedRider, orderID)
 	}
 	if s.hooks.OnStatusChange != nil {
 		var ridStr *string
@@ -575,7 +578,7 @@ func (s *Service) UpdateStatus(ctx context.Context, input *UpdateStatusInput) (*
 			v := assignedRider.String()
 			ridStr = &v
 		}
-		s.hooks.OnStatusChange(ctx, StatusEvent{
+		s.hooks.OnStatusChange(postCtx, StatusEvent{
 			OrderID:         orderID.String(),
 			Status:          target,
 			AssignedRiderID: ridStr,

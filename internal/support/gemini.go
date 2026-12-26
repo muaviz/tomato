@@ -51,6 +51,8 @@ type geminiContent struct {
 
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
+	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 }
@@ -99,9 +101,7 @@ func (c *GeminiClient) AskGrounded(
 	ctx context.Context,
 	orderID string,
 	question string,
-	expectedStatus string,
-	expectedDelay string,
-	runTool func(ctx context.Context) (map[string]any, error),
+	runTool func(ctx context.Context) (facts map[string]any, expectedStatus string, expectedDelay string, err error),
 ) (string, error) {
 	if !c.Configured() {
 		return "", errors.New("gemini api key not configured")
@@ -158,7 +158,8 @@ func (c *GeminiClient) AskGrounded(
 	}
 
 	// Ignore any order_id supplied by the model; always execute against the pre-authorized request order.
-	facts, err := runTool(ctx)
+	// Compare Turn-2 output against the fresh status/delay returned by the tool, never a stale pre-LLM snapshot.
+	facts, expectedStatus, expectedDelay, err := runTool(ctx)
 	if err != nil {
 		return "", err
 	}
