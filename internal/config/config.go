@@ -43,7 +43,7 @@ type Config struct {
 func Defaults() Config {
 	return Config{
 		Port:                     "8080",
-		GeminiModel:              "gemini-3.8-flash",
+		GeminiModel:              "gemini-3.5-flash-lite",
 		DispatchIdleInterval:     60 * time.Second,
 		JWTTTL:                   24 * time.Hour,
 		WebhookTolerance:         300 * time.Second,

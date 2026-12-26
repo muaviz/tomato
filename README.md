@@ -30,7 +30,7 @@ docker compose up --build
 | `PAYMENT_WEBHOOK_SECRET` | **Yes** | — | HMAC-SHA256 webhook secret (`whsec_aiopen_r2_test` on grading deploy) |
 | `ENABLE_EVAL_HOOKS` | No | `false` | Enables `POST /api/eval/actors` (`404` when `false`) |
 | `GEMINI_API_KEY` | No | `""` | Gemini REST key (`x-goog-api-key`); falls back deterministically when unset |
-| `GEMINI_MODEL` | No | `gemini-3.8-flash` | Gemini model ID |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model ID |
 | `DISPATCH_IDLE_INTERVAL` | No | `60s` | Sweeper DB backoff when idle (`5s` locally, `60s` on Neon) |
 
 ## Test Logins & Actor Creation
