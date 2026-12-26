@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -59,5 +60,12 @@ func TestClassifyDelay(t *testing.T) {
 		if got := ClassifyDelay(tc.in); got != tc.want {
 			t.Fatalf("%s: got %s, want %s", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestHaversineAntipodal(t *testing.T) {
+	d := HaversineKM(12.97, 77.59, -12.97, -102.41)
+	if math.IsNaN(d) || math.IsInf(d, 0) || d <= 0 {
+		t.Fatalf("expected finite positive antipodal distance, got %v", d)
 	}
 }

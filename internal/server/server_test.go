@@ -169,6 +169,19 @@ func TestPhase1HealthDocsAndErrors(t *testing.T) {
 	rEval := doJSON(t, http.MethodPost, ts.URL+"/api/eval/actors", `{"riders":1,"restaurants":0,"customers":0}`)
 	defer rEval.Body.Close()
 	assertErrorEnvelope(t, rEval, http.StatusNotFound, "NOT_FOUND")
+
+	oversized := `{"email":"` + strings.Repeat("a", 1<<20) + `","password":"x"}`
+	r413 := doJSON(t, http.MethodPost, ts.URL+"/api/auth/login", oversized)
+	defer r413.Body.Close()
+	assertErrorEnvelope(t, r413, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE")
+
+	rOrd413 := doJSON(t, http.MethodPost, ts.URL+"/api/orders", oversized)
+	defer rOrd413.Body.Close()
+	assertErrorEnvelope(t, rOrd413, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE")
+
+	rWH413 := postWebhook(t, ts.URL+"/api/payments/webhook", "", oversized)
+	defer rWH413.Body.Close()
+	assertErrorEnvelope(t, rWH413, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE")
 }
 
 func TestPhase1AuthAndEvalActors(t *testing.T) {
@@ -180,6 +193,12 @@ func TestPhase1AuthAndEvalActors(t *testing.T) {
 		`{"email":"admin-attempt-`+time.Now().Format("150405.000000")+`@test.local","password":"password123","role":"admin"}`)
 	defer rAdmin.Body.Close()
 	assertErrorEnvelope(t, rAdmin, http.StatusBadRequest, "BAD_REQUEST")
+
+	// Multibyte password exceeding bcrypt's 72-byte limit (20 runes = 80 bytes) must return 400, not 500.
+	rLongPW := doJSON(t, http.MethodPost, ts.URL+"/api/auth/register",
+		`{"email":"longpw-`+time.Now().Format("150405.000000")+`@test.local","password":"`+strings.Repeat("😀", 20)+`","role":"customer"}`)
+	defer rLongPW.Body.Close()
+	assertErrorEnvelope(t, rLongPW, http.StatusBadRequest, "BAD_REQUEST")
 
 	// Unknown field on register must be rejected (mass-assignment protection).
 	rUnknown := doJSON(t, http.MethodPost, ts.URL+"/api/auth/register",

@@ -116,7 +116,7 @@ func (s *Store) UpdateLocation(ctx context.Context, input *LocationInput) (*Loca
 	}
 
 	if input.Body.Lat == nil || input.Body.Lng == nil || !ValidCoords(*input.Body.Lat, *input.Body.Lng) {
-		return nil, apierr.InvalidCoordinates("lat must be in [-90,90] and lng in [-180,180]")
+		return nil, apierr.InvalidCoordinates("lat must be in [-85.05112878,85.05112878] and lng in [-180,180]")
 	}
 
 	// Rider JWT proves existence with zero DB hit on the 5s hot path; verify for admin to avoid phantom GEO members.
@@ -184,7 +184,9 @@ func (s *Store) Ping(ctx context.Context, riderID uuid.UUID, lat, lng float64) (
 			for _, oid := range orderIDs {
 				pubPipe.Publish(ctx, OrderChannel(oid), payload)
 			}
-			_, _ = pubPipe.Exec(ctx)
+			if _, err := pubPipe.Exec(ctx); err != nil && s.logger != nil {
+				s.logger.Warn("redis_publish_location_failed", "rider_id", idStr, "error", err)
+			}
 		}
 	}
 	return ts, nil
@@ -247,7 +249,35 @@ func (s *Store) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float64
 
 func (s *Store) GetRiderPos(ctx context.Context, riderID uuid.UUID) (*orders.RiderLocationDTO, bool) {
 	vals, err := s.rdb.HMGet(ctx, PosKey(riderID.String()), "lat", "lng", "ts").Result()
-	if err != nil || len(vals) != 3 || vals[0] == nil || vals[1] == nil || vals[2] == nil {
+	if err != nil {
+		return nil, false
+	}
+	return parseRiderPos(vals)
+}
+
+func (s *Store) GetRiderPositions(ctx context.Context, riderIDs []uuid.UUID) map[uuid.UUID]*orders.RiderLocationDTO {
+	out := make(map[uuid.UUID]*orders.RiderLocationDTO, len(riderIDs))
+	if len(riderIDs) == 0 {
+		return out
+	}
+	pipe := s.rdb.Pipeline()
+	cmds := make([]*redis.SliceCmd, len(riderIDs))
+	for i, id := range riderIDs {
+		cmds[i] = pipe.HMGet(ctx, PosKey(id.String()), "lat", "lng", "ts")
+	}
+	_, _ = pipe.Exec(ctx)
+	for i, cmd := range cmds {
+		if vals, err := cmd.Result(); err == nil {
+			if pos, ok := parseRiderPos(vals); ok {
+				out[riderIDs[i]] = pos
+			}
+		}
+	}
+	return out
+}
+
+func parseRiderPos(vals []any) (*orders.RiderLocationDTO, bool) {
+	if len(vals) != 3 || vals[0] == nil || vals[1] == nil || vals[2] == nil {
 		return nil, false
 	}
 	latStr, ok1 := vals[0].(string)
@@ -280,9 +310,9 @@ func (s *Store) RemoveActiveOrder(ctx context.Context, riderID, orderID uuid.UUI
 	}
 }
 
-func (s *Store) OnlineCount(ctx context.Context, riderIDs []uuid.UUID) int {
+func (s *Store) OnlineCount(ctx context.Context, riderIDs []uuid.UUID) (int, error) {
 	if len(riderIDs) == 0 {
-		return 0
+		return 0, nil
 	}
 	keys := make([]string, len(riderIDs))
 	for i, id := range riderIDs {
@@ -290,7 +320,7 @@ func (s *Store) OnlineCount(ctx context.Context, riderIDs []uuid.UUID) int {
 	}
 	vals, err := s.rdb.MGet(ctx, keys...).Result()
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	count := 0
 	for _, v := range vals {
@@ -298,7 +328,7 @@ func (s *Store) OnlineCount(ctx context.Context, riderIDs []uuid.UUID) int {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
 func (s *Store) Publish(ctx context.Context, orderID string, payload []byte) {

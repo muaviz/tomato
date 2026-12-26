@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	defaultGeneralRPM  = 300
+	defaultGeneralRPM  = 1000
 	defaultLocationRPM = 60
 	defaultSupportRPM  = 20
 	windowSeconds      = 60
@@ -78,10 +78,11 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 		now := time.Now().Unix()
 		win := now / windowSeconds
 		key := fmt.Sprintf("rl:%s:%s:%d", bucket, actorID, win)
+		ttl := time.Duration(windowSeconds-(now%windowSeconds)+1) * time.Second
 
 		pipe := l.rdb.Pipeline()
 		incr := pipe.Incr(r.Context(), key)
-		pipe.Expire(r.Context(), key, time.Duration(windowSeconds)*time.Second)
+		pipe.Expire(r.Context(), key, ttl)
 		if _, err := pipe.Exec(r.Context()); err != nil {
 			if l.logger != nil {
 				l.logger.Warn("ratelimit_redis_fail_open", "key", key, "error", err)
@@ -106,6 +107,9 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 
 func (l *Limiter) classify(path string, claims auth.Claims) (bucket, actorID string, limit int) {
 	if strings.HasPrefix(path, "/api/riders/") && strings.HasSuffix(path, "/location") {
+		if claims.Role == auth.RoleAdmin {
+			return "", "", 0
+		}
 		id := claims.UserID.String()
 		if claims.RiderID != nil {
 			id = claims.RiderID.String()

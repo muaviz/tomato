@@ -38,10 +38,10 @@ func (c *GeminiClient) Configured() bool {
 }
 
 type geminiRequest struct {
-	SystemInstruction *geminiContent     `json:"systemInstruction,omitempty"`
-	Contents          []geminiContent    `json:"contents"`
-	Tools             []geminiTool       `json:"tools,omitempty"`
-	GenerationConfig  *geminiGenConfig   `json:"generationConfig,omitempty"`
+	SystemInstruction *geminiContent   `json:"systemInstruction,omitempty"`
+	Contents          []geminiContent  `json:"contents"`
+	Tools             []geminiTool     `json:"tools,omitempty"`
+	GenerationConfig  *geminiGenConfig `json:"generationConfig,omitempty"`
 }
 
 type geminiContent struct {
@@ -208,7 +208,7 @@ func (c *GeminiClient) AskGrounded(
 
 	var text string
 	for _, p := range resp2.Candidates[0].Content.Parts {
-		if strings.TrimSpace(p.Text) != "" {
+		if !p.Thought && strings.TrimSpace(p.Text) != "" {
 			text = p.Text
 			break
 		}

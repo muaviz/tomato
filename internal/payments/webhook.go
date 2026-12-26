@@ -44,7 +44,7 @@ type webhookPayload struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
 	Data struct {
-		OrderID string       `json:"order_id"`
+		OrderID string          `json:"order_id"`
 		Amount  json.RawMessage `json:"amount"`
 	} `json:"data"`
 }

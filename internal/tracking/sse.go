@@ -203,6 +203,9 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if err := json.Unmarshal(raw, &se); err != nil {
 					continue
 				}
+				if r := statusRank(se.Status); r == 0 || r < statusRank(curStatus) {
+					continue
+				}
 				curStatus = se.Status
 				if se.AssignedRiderID != nil {
 					curRider = se.AssignedRiderID
@@ -316,6 +319,23 @@ func writeErr(w http.ResponseWriter, err error) {
 
 func isTerminalStatus(status string) bool {
 	return status == orders.StatusDelivered || status == orders.StatusCancelled
+}
+
+func statusRank(status string) int {
+	switch status {
+	case orders.StatusPlaced:
+		return 1
+	case orders.StatusAccepted:
+		return 2
+	case orders.StatusReady:
+		return 3
+	case orders.StatusPickedUp:
+		return 4
+	case orders.StatusDelivered, orders.StatusCancelled:
+		return 5
+	default:
+		return 0
+	}
 }
 
 func writeSSEEvent(rc *http.ResponseController, w http.ResponseWriter, id int, event string, data any) error {

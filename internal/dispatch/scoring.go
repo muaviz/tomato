@@ -15,6 +15,7 @@ const (
 	maxBatchPickupKM = 1.5
 	maxBatchDetourKM = 3.0
 	batchScorePenKM  = 1.0
+	unbatchedPenKM   = 100.0 // Must exceed widest radius (20 km) + activeLoadPenKM so idle/batch riders always win.
 	activeLoadPenKM  = 1.5
 	surgeCacheTTL    = 2 * time.Second
 )
@@ -82,6 +83,15 @@ func BatchDetourKM(existing activeOrderInfo, riderPos *orders.RiderLocationDTO, 
 	return detour, detour <= maxBatchDetourKM
 }
 
+func (e *Engine) cachedSurge() SurgeStats {
+	e.surgeMu.Lock()
+	defer e.surgeMu.Unlock()
+	if e.surgeAt.IsZero() {
+		return ComputeSurge(0, 0)
+	}
+	return e.surgeCache
+}
+
 func (e *Engine) getSurgeStats(ctx context.Context) SurgeStats {
 	e.surgeMu.Lock()
 	if !e.surgeAt.IsZero() && time.Since(e.surgeAt) < surgeCacheTTL {
@@ -93,44 +103,36 @@ func (e *Engine) getSurgeStats(ctx context.Context) SurgeStats {
 
 	var readyUnassigned int
 	if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL`).Scan(&readyUnassigned); err != nil {
-		e.surgeMu.Lock()
-		st := e.surgeCache
-		e.surgeMu.Unlock()
-		return st
+		return e.cachedSurge()
 	}
 
-	// shortcut: capped at 500 riders for surge ratio, scan in pages above 500 active free riders.
-	rows, err := e.pool.Query(ctx, `SELECT id FROM riders WHERE active_count < capacity LIMIT 500`)
+	// shortcut: capped at 500 most recent riders for surge ratio, scan in pages above 500 active free riders.
+	rows, err := e.pool.Query(ctx, `SELECT id FROM riders WHERE active_count < capacity ORDER BY created_at DESC LIMIT 500`)
 	if err != nil {
-		e.surgeMu.Lock()
-		st := e.surgeCache
-		e.surgeMu.Unlock()
-		return st
+		return e.cachedSurge()
 	}
 	var ids []uuid.UUID
 	for rows.Next() {
 		var id uuid.UUID
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			e.surgeMu.Lock()
-			st := e.surgeCache
-			e.surgeMu.Unlock()
-			return st
+			return e.cachedSurge()
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		e.surgeMu.Lock()
-		st := e.surgeCache
-		e.surgeMu.Unlock()
-		return st
+		return e.cachedSurge()
 	}
 	rows.Close()
 
 	activeRiders := len(ids)
 	if len(ids) > 0 && e.locStore != nil {
-		activeRiders = e.locStore.OnlineCount(ctx, ids)
+		n, err := e.locStore.OnlineCount(ctx, ids)
+		if err != nil {
+			return e.cachedSurge()
+		}
+		activeRiders = n
 	}
 
 	st := ComputeSurge(readyUnassigned, activeRiders)

@@ -213,9 +213,9 @@ func (s *Service) resolveOrderID(ctx context.Context, claims auth.Claims, explic
 
 func (s *Service) getOrderSnapshot(ctx context.Context, claims auth.Claims, orderID uuid.UUID) (orderSnapshot, error) {
 	var (
-		snap          orderSnapshot
-		pickup        orders.Point
-		dropoff       orders.Point
+		snap    orderSnapshot
+		pickup  orders.Point
+		dropoff orders.Point
 	)
 	err := s.pool.QueryRow(ctx, `
 		SELECT o.id, o.customer_id, o.status, o.assigned_rider_id,

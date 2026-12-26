@@ -127,6 +127,10 @@ func TestPhase3LocationsGeoTTLAndPruning(t *testing.T) {
 	if len(nearby) < 2 || nearby[0].RiderID.String() != r1.ID || nearby[1].RiderID.String() != r2.ID {
 		t.Fatalf("expected [r1, r2] nearest order, got %+v", nearby)
 	}
+	posMap := srv.Locations.GetRiderPositions(ctx, []uuid.UUID{uuid.MustParse(r1.ID), uuid.MustParse(r2.ID), uuid.New()})
+	if len(posMap) != 2 || posMap[uuid.MustParse(r1.ID)] == nil || posMap[uuid.MustParse(r2.ID)] == nil {
+		t.Fatalf("expected GetRiderPositions to return 2 live positions, got %+v", posMap)
+	}
 
 	// Verify active_orders Pub/Sub event fires on location ping.
 	orderID := uuid.New()

@@ -254,17 +254,44 @@ func TestPhase5SSETrackingETAAndHeartbeat(t *testing.T) {
 		t.Fatalf("did not receive location_update with eta_minutes")
 	}
 
-	// 5. PICKED_UP -> DELIVERED closes SSE stream cleanly.
+	// 5. PICKED_UP -> out-of-order/unknown status events ignored -> DELIVERED closes SSE stream cleanly.
 	pu := doAuthJSON(t, http.MethodPost, ts.URL+"/api/orders/"+orderID+"/status", r1.Token, "", `{"status":"PICKED_UP"}`)
 	pu.Body.Close()
+	var sawPickedUp bool
+	for i := 0; i < 6 && !sawPickedUp; i++ {
+		f := readSSEFrame(t, br, 3*time.Second)
+		if f.Event == "status_update" && strings.Contains(f.Data, `"status":"PICKED_UP"`) {
+			sawPickedUp = true
+		}
+	}
+	if !sawPickedUp {
+		t.Fatalf("did not receive PICKED_UP status_update")
+	}
+
+	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, staleStatus := range []string{"READY", "BOGUS_STATUS"} {
+		b, _ := json.Marshal(map[string]any{
+			"type":     "status_update",
+			"order_id": orderID,
+			"status":   staleStatus,
+			"ts":       nowTS,
+		})
+		srv.Locations.Publish(bg, orderID, b)
+	}
+
 	del := doAuthJSON(t, http.MethodPost, ts.URL+"/api/orders/"+orderID+"/status", r1.Token, "", `{"status":"DELIVERED"}`)
 	del.Body.Close()
 
 	var gotDelivered bool
 	for i := 0; i < 10 && !gotDelivered; i++ {
 		f := readSSEFrame(t, br, 3*time.Second)
-		if f.Event == "status_update" && strings.Contains(f.Data, `"status":"DELIVERED"`) {
-			gotDelivered = true
+		if f.Event == "status_update" {
+			if strings.Contains(f.Data, `"status":"READY"`) || strings.Contains(f.Data, `"status":"BOGUS_STATUS"`) {
+				t.Fatalf("SSE must ignore regressed/unknown status_update, got %+v", f)
+			}
+			if strings.Contains(f.Data, `"status":"DELIVERED"`) {
+				gotDelivered = true
+			}
 		}
 	}
 	if !gotDelivered {

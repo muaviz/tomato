@@ -105,5 +105,5 @@ go run ./cmd/sim \
 ## AI Usage Log
 
 - **Planning & Architecture**: Used Antigravity (AI coding assistant) to review the brief, lock trade-offs, design the Postgres lock hierarchy, Redis key schema, and SSE multiplexing hub.
-- **Implementation & Reviews**: Built phase-by-phase (Phases 0–7) with real Postgres 17 + Redis 7 integration tests (`-race`) and full code reviews catching subtle issues (e.g., Neon PgBouncer `QueryExecModeExec`, cold-Redis `Eval` for pipelined Lua pruning, Gemini 3 `thoughtSignature` echoing, stale-snapshot grounding race, and post-commit `context.WithoutCancel`).
+- **Implementation & Reviews**: Built phase-by-phase (Phases 0–8) with real Postgres 17 + Redis 7 integration tests (`-race`) and full code reviews catching subtle issues (e.g., Neon PgBouncer `QueryExecModeExec`, cold-Redis `Eval` for pipelined Lua pruning, Gemini 3 `thoughtSignature` echoing, stale-snapshot grounding race, and post-commit `context.WithoutCancel`).
 - **Verification**: All tests, race checks, simulator invariants, and final architectural explanations are verified locally against real databases before submission.

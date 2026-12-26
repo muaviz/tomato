@@ -177,17 +177,19 @@ func (e *Engine) claimJob(ctx context.Context) (*claimedJob, error) {
 
 func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 	var (
-		status        string
-		assignedRider *uuid.UUID
-		pickupLat     float64
-		pickupLng     float64
-		dropoffLat    float64
-		dropoffLng    float64
+		status         string
+		assignedRider  *uuid.UUID
+		pickupLat      float64
+		pickupLng      float64
+		dropoffLat     float64
+		dropoffLng     float64
+		allowUnbatched bool
 	)
 	err := e.pool.QueryRow(ctx, `
-		SELECT status, assigned_rider_id, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
+		SELECT status, assigned_rider_id, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
+		       COALESCE(ready_at <= NOW() - interval '2 seconds', true)
 		FROM orders WHERE id = $1
-	`, job.OrderID).Scan(&status, &assignedRider, &pickupLat, &pickupLng, &dropoffLat, &dropoffLng)
+	`, job.OrderID).Scan(&status, &assignedRider, &pickupLat, &pickupLng, &dropoffLat, &dropoffLng, &allowUnbatched)
 	if errors.Is(err, pgx.ErrNoRows) || status != orders.StatusReady || assignedRider != nil {
 		_, _ = e.pool.Exec(ctx, `DELETE FROM dispatch_jobs WHERE order_id = $1`, job.OrderID)
 		return
@@ -251,7 +253,8 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 
 	newPickup := orders.Point{Lat: pickupLat, Lng: pickupLng}
 	newDropoff := orders.Point{Lat: dropoffLat, Lng: dropoffLng}
-	chosen, err := e.pickEligibleRider(ctx, candidates, newPickup, newDropoff)
+	// Only allow unbatched busy cap=2 fallback on the widest radius stage so closer busy riders never beat distant idle/batch riders.
+	chosen, err := e.pickEligibleRider(ctx, candidates, newPickup, newDropoff, allowUnbatched && stage == len(e.cfg.RadiiKm)-1)
 	if err != nil {
 		e.logger.Error("dispatch_filter_error", "order_id", job.OrderID, "error", err)
 		e.releaseJobRetry(ctx, job.OrderID, 1*time.Second)
@@ -286,7 +289,7 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 	e.createOffer(ctx, job.OrderID, *chosen)
 }
 
-func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.NearbyRider, newPickup, newDropoff orders.Point) (*uuid.UUID, error) {
+func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.NearbyRider, newPickup, newDropoff orders.Point, allowUnbatched bool) (*uuid.UUID, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -324,14 +327,17 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 		}
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
 	if len(loads) == 0 {
 		return nil, nil
 	}
 
 	// Fetch existing active orders in one query for capacity-2 riders considered for 2-order route batching.
 	existingByRider := make(map[uuid.UUID]activeOrderInfo, len(batchIDs))
+	var posIDs []uuid.UUID
 	if len(batchIDs) > 0 {
 		oRows, err := e.pool.Query(ctx, `
 			SELECT assigned_rider_id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
@@ -349,12 +355,20 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 				return nil, err
 			}
 			existingByRider[rid] = info
+			if info.Status == orders.StatusPickedUp {
+				posIDs = append(posIDs, rid)
+			}
 		}
 		if err := oRows.Err(); err != nil {
 			oRows.Close()
 			return nil, err
 		}
 		oRows.Close()
+	}
+
+	var posByRider map[uuid.UUID]*orders.RiderLocationDTO
+	if len(posIDs) > 0 && e.locStore != nil {
+		posByRider = e.locStore.GetRiderPositions(ctx, posIDs)
 	}
 
 	// Score eligible riders: distance_km + active_count*1.5 (+ 1.0km batch penalty so idle riders win ties).
@@ -375,13 +389,18 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 				continue
 			}
 			var pos *orders.RiderLocationDTO
-			if existing.Status == orders.StatusPickedUp && e.locStore != nil {
-				pos, _ = e.locStore.GetRiderPos(ctx, nr.RiderID)
+			if existing.Status == orders.StatusPickedUp {
+				pos = posByRider[nr.RiderID]
 			}
 			if _, ok := BatchDetourKM(existing, pos, newPickup, newDropoff); !ok {
-				continue
+				if !allowUnbatched {
+					continue
+				}
+				// Anti-starvation fallback after 2s in READY (widest radius stage only) so distant/opposite orders still match busy cap=2 riders.
+				score += unbatchedPenKM
+			} else {
+				score += batchScorePenKM
 			}
-			score += batchScorePenKM
 		}
 		if !found || score < bestScore {
 			bestID = nr.RiderID
@@ -464,7 +483,7 @@ func (e *Engine) createOfferTX(ctx context.Context, orderID, riderID uuid.UUID) 
 	// Lock rider row FIRST so concurrent offer creation for the same rider serializes the pending-count check.
 	var activeCount, capacity int
 	if err := tx.QueryRow(ctx, `SELECT active_count, capacity FROM riders WHERE id = $1 FOR UPDATE`, riderID).Scan(&activeCount, &capacity); err != nil {
-		return 0, true
+		return 500 * time.Millisecond, true
 	}
 	var pendingCount int
 	if err := tx.QueryRow(ctx, `

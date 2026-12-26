@@ -268,12 +268,14 @@ func (e *Engine) AcceptOffer(ctx context.Context, input *AcceptOfferInput) (*Acc
 	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer postCancel()
 
+	// Add to active_orders before cancelling other offers to shrink the race window with an immediate cancel.
+	e.locStore.AddActiveOrder(postCtx, riderID, orderID)
+
 	// If rider is now full, release their other pending offers in separate orders->offers TXs
 	// so those orders re-dispatch immediately instead of waiting 30s to expire.
 	if newActive == capacity {
 		e.cancelRiderOtherPendingOffers(postCtx, riderID, offerID)
 	}
-	e.locStore.AddActiveOrder(postCtx, riderID, orderID)
 
 	riderIDStr := riderID.String()
 	var eta *int
@@ -313,9 +315,14 @@ func (e *Engine) cancelRiderOtherPendingOffers(ctx context.Context, riderID, acc
 	var others []pair
 	for rows.Next() {
 		var p pair
-		if err := rows.Scan(&p.offerID, &p.orderID); err == nil {
-			others = append(others, p)
+		if err := rows.Scan(&p.offerID, &p.orderID); err != nil {
+			e.logger.Warn("dispatch_scan_other_offer_failed", "rider_id", riderID, "error", err)
+			break
 		}
+		others = append(others, p)
+	}
+	if err := rows.Err(); err != nil {
+		e.logger.Warn("dispatch_iter_other_offers_failed", "rider_id", riderID, "error", err)
 	}
 	rows.Close()
 
@@ -339,6 +346,7 @@ func (e *Engine) cancelRiderOtherPendingOffers(ctx context.Context, riderID, acc
 			_ = tx.Rollback(ctx)
 			continue
 		}
+		needsWake := false
 		if tag.RowsAffected() > 0 && st == orders.StatusReady && ar == nil {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO dispatch_jobs (order_id, next_attempt_at, locked_until, updated_at)
@@ -350,9 +358,15 @@ func (e *Engine) cancelRiderOtherPendingOffers(ctx context.Context, riderID, acc
 				_ = tx.Rollback(ctx)
 				continue
 			}
+			needsWake = true
+		}
+		if err := tx.Commit(ctx); err != nil {
+			e.logger.Warn("dispatch_cancel_other_offer_commit_failed", "order_id", p.orderID, "error", err)
+			continue
+		}
+		if needsWake {
 			requeued = true
 		}
-		_ = tx.Commit(ctx)
 	}
 	if requeued {
 		e.WakeWorkers()

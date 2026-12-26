@@ -107,12 +107,12 @@ type CreateOrderInput struct {
 	Authorization  string `header:"Authorization"`
 	IdempotencyKey string `header:"Idempotency-Key"`
 	Body           struct {
-		RestaurantID string       `json:"restaurant_id" minLength:"1"`
-		Dropoff      *PointInput  `json:"dropoff"`
-		Address      string       `json:"address,omitempty" maxLength:"500"`
-		Items        []ItemDTO    `json:"items,omitempty"`
+		RestaurantID string        `json:"restaurant_id" minLength:"1"`
+		Dropoff      *PointInput   `json:"dropoff"`
+		Address      string        `json:"address,omitempty" maxLength:"500"`
+		Items        []ItemDTO     `json:"items,omitempty"`
 		Total        *money.Amount `json:"total,omitempty"`
-		_            struct{}     `additionalProperties:"true"`
+		_            struct{}      `additionalProperties:"true"`
 	}
 }
 
@@ -428,17 +428,16 @@ func (s *Service) UpdateStatus(ctx context.Context, input *UpdateStatusInput) (*
 	var (
 		currentStatus string
 		customerID    uuid.UUID
-		restaurantID  uuid.UUID
 		restOwnerID   uuid.UUID
 		assignedRider *uuid.UUID
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT o.status, o.customer_id, o.restaurant_id, r.owner_id, o.assigned_rider_id
+		SELECT o.status, o.customer_id, r.owner_id, o.assigned_rider_id
 		FROM orders o
 		JOIN restaurants r ON r.id = o.restaurant_id
 		WHERE o.id = $1
 		FOR UPDATE OF o
-	`, orderID).Scan(&currentStatus, &customerID, &restaurantID, &restOwnerID, &assignedRider)
+	`, orderID).Scan(&currentStatus, &customerID, &restOwnerID, &assignedRider)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, apierr.NotFound("order not found")
 	}

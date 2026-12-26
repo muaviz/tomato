@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/muaviz/tomato/internal/config"
 	"github.com/muaviz/tomato/internal/db"
+	"github.com/muaviz/tomato/internal/dispatch"
 	"github.com/muaviz/tomato/internal/locations"
 	"github.com/muaviz/tomato/internal/server"
 	"github.com/redis/go-redis/v9"
@@ -411,5 +412,84 @@ func TestPhase4CapacityAndSaturationRecovery(t *testing.T) {
 	_, recoveredOrder := waitForOffer(t, ts.URL, r1.ID, r1.Token, 5*time.Second)
 	if recoveredOrder == "" {
 		t.Fatalf("expected waiting 3rd order to be re-offered after rider delivered")
+	}
+}
+
+func TestPhase4SweeperDrainsNonRequeuedExpiredOffers(t *testing.T) {
+	ts, pool, _ := setupTestEnv(t, true)
+	bg := context.Background()
+	eng := dispatch.NewEngine(pool, nil, nil, config.Defaults(), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+
+	evResp := doJSON(t, http.MethodPost, ts.URL+"/api/eval/actors",
+		`{"riders":1,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}`)
+	defer evResp.Body.Close()
+	var ev struct {
+		Riders      []struct{ ID string } `json:"riders"`
+		Restaurants []struct{ ID string } `json:"restaurants"`
+		Customers   []struct{ ID string } `json:"customers"`
+	}
+	if err := json.NewDecoder(evResp.Body).Decode(&ev); err != nil {
+		t.Fatalf("decode eval: %v", err)
+	}
+	r1, rest, cust := ev.Riders[0], ev.Restaurants[0], ev.Customers[0]
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = pool.Exec(c, `DELETE FROM orders WHERE customer_id = $1`, cust.ID)
+		_, _ = pool.Exec(c, `DELETE FROM users WHERE id = (SELECT user_id FROM riders WHERE id = $1)`, r1.ID)
+		_, _ = pool.Exec(c, `DELETE FROM users WHERE id = (SELECT owner_id FROM restaurants WHERE id = $1)`, rest.ID)
+		_, _ = pool.Exec(c, `DELETE FROM users WHERE id = $1`, cust.ID)
+	})
+
+	// Insert 55 CANCELLED orders (> expiryBatchSize=50) sorting BEFORE 1 READY order so the READY order lands in batch 2.
+	const cancelledCount = 55
+	orderIDs := make([]string, 0, cancelledCount+1)
+	for i := 1; i <= cancelledCount; i++ {
+		oid := fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
+		orderIDs = append(orderIDs, oid)
+		if _, err := pool.Exec(bg, `
+			INSERT INTO orders (id, customer_id, restaurant_id, status, total, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, cancelled_at)
+			VALUES ($1, $2, $3, 'CANCELLED', 10.00, 12.9716, 77.5946, 12.98, 77.60, NOW())
+		`, oid, cust.ID, rest.ID); err != nil {
+			t.Fatalf("insert cancelled order %d: %v", i, err)
+		}
+		if _, err := pool.Exec(bg, `
+			INSERT INTO dispatch_offers (id, order_id, rider_id, status, expires_at)
+			VALUES ($1, $2, $3, 'PENDING', NOW() - interval '1 second')
+		`, uuid.New(), oid, r1.ID); err != nil {
+			t.Fatalf("insert expired offer %d: %v", i, err)
+		}
+	}
+
+	readyID := "ffffffff-ffff-4fff-8fff-000000000001"
+	orderIDs = append(orderIDs, readyID)
+	if _, err := pool.Exec(bg, `
+		INSERT INTO orders (id, customer_id, restaurant_id, status, total, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, ready_at)
+		VALUES ($1, $2, $3, 'READY', 10.00, 12.9716, 77.5946, 12.98, 77.60, NOW())
+	`, readyID, cust.ID, rest.ID); err != nil {
+		t.Fatalf("insert ready order: %v", err)
+	}
+	if _, err := pool.Exec(bg, `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, status, expires_at)
+		VALUES ($1, $2, $3, 'PENDING', NOW() - interval '1 second')
+	`, uuid.New(), readyID, r1.ID); err != nil {
+		t.Fatalf("insert ready expired offer: %v", err)
+	}
+
+	eng.SweepOnce(bg)
+
+	var expiredCount int
+	if err := pool.QueryRow(bg, `SELECT count(*) FROM dispatch_offers WHERE order_id = ANY($1::uuid[]) AND status = 'EXPIRED'`, orderIDs).Scan(&expiredCount); err != nil {
+		t.Fatalf("count expired offers: %v", err)
+	}
+	if expiredCount != len(orderIDs) {
+		t.Fatalf("expected all %d expired offers drained in one SweepOnce, got %d", len(orderIDs), expiredCount)
+	}
+
+	var requeued int
+	if err := pool.QueryRow(bg, `SELECT count(*) FROM dispatch_jobs WHERE order_id = $1`, readyID).Scan(&requeued); err != nil {
+		t.Fatalf("check ready dispatch job: %v", err)
+	}
+	if requeued != 1 {
+		t.Fatalf("expected ready order %s in batch 2 to be re-enqueued, got %d", readyID, requeued)
 	}
 }

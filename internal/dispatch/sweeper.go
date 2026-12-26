@@ -63,7 +63,7 @@ func (e *Engine) SweepOnce(ctx context.Context) bool {
 }
 
 func (e *Engine) expireDueOffers(ctx context.Context) bool {
-	expiredAny := false
+	requeuedAny := false
 	for {
 		rows, err := e.pool.Query(ctx, `
 			SELECT DISTINCT order_id FROM dispatch_offers
@@ -75,35 +75,46 @@ func (e *Engine) expireDueOffers(ctx context.Context) bool {
 			if ctx.Err() == nil {
 				e.logger.Error("sweeper_query_expired_error", "error", err)
 			}
-			return expiredAny
+			return requeuedAny
 		}
 		var orderIDs []uuid.UUID
 		for rows.Next() {
 			var oid uuid.UUID
-			if err := rows.Scan(&oid); err == nil {
-				orderIDs = append(orderIDs, oid)
+			if err := rows.Scan(&oid); err != nil {
+				if ctx.Err() == nil {
+					e.logger.Error("sweeper_scan_expired_error", "error", err)
+				}
+				break
 			}
+			orderIDs = append(orderIDs, oid)
+		}
+		if err := rows.Err(); err != nil && ctx.Err() == nil {
+			e.logger.Error("sweeper_iter_expired_error", "error", err)
 		}
 		rows.Close()
 
 		progressed := false
 		for _, oid := range orderIDs {
-			if e.expireOffersForOrder(ctx, oid) {
-				expiredAny = true
+			expired, requeued := e.expireOffersForOrder(ctx, oid)
+			if expired {
 				progressed = true
+			}
+			if requeued {
+				requeuedAny = true
 			}
 		}
 		if !progressed || len(orderIDs) < expiryBatchSize || ctx.Err() != nil {
-			return expiredAny
+			return requeuedAny
 		}
 	}
 }
 
 // expireOffersForOrder locks orders -> dispatch_offers -> dispatch_jobs (strict global lock order).
-func (e *Engine) expireOffersForOrder(ctx context.Context, orderID uuid.UUID) bool {
+// Returns (expired, requeued) so the batch loop drains non-requeued expired offers while only waking workers on requeue.
+func (e *Engine) expireOffersForOrder(ctx context.Context, orderID uuid.UUID) (bool, bool) {
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -112,7 +123,7 @@ func (e *Engine) expireOffersForOrder(ctx context.Context, orderID uuid.UUID) bo
 		assignedRider *uuid.UUID
 	)
 	if err := tx.QueryRow(ctx, `SELECT status, assigned_rider_id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&status, &assignedRider); err != nil {
-		return false
+		return false, false
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE dispatch_offers
@@ -120,7 +131,7 @@ func (e *Engine) expireOffersForOrder(ctx context.Context, orderID uuid.UUID) bo
 		WHERE order_id = $1 AND status = 'PENDING' AND expires_at <= NOW()
 	`, orderID)
 	if err != nil {
-		return false
+		return false, false
 	}
 	requeued := false
 	if tag.RowsAffected() > 0 && status == orders.StatusReady && assignedRider == nil {
@@ -130,14 +141,14 @@ func (e *Engine) expireOffersForOrder(ctx context.Context, orderID uuid.UUID) bo
 			ON CONFLICT (order_id) DO UPDATE
 			SET next_attempt_at = NOW(), locked_until = NULL, updated_at = NOW()
 		`, orderID); err != nil {
-			return false
+			return false, false
 		}
 		requeued = true
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false
+		return false, false
 	}
-	return requeued
+	return tag.RowsAffected() > 0, requeued
 }
 
 func (e *Engine) reconcileOrphans(ctx context.Context) bool {

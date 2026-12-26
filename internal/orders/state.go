@@ -17,16 +17,16 @@ const (
 )
 
 const (
-	DelayOnTime          = "ON_TIME"
-	DelayWaitingPayment  = "WAITING_FOR_PAYMENT"
-	DelayRestaurantPrep  = "RESTAURANT_PREP_DELAY"
-	DelayNoRider         = "NO_RIDER_AVAILABLE"
-	DelayWaitingRider    = "WAITING_FOR_RIDER"
-	DelayRiderPickup     = "RIDER_PICKUP_DELAY"
-	DelayTransit         = "TRANSIT_DELAY"
-	DelayDeliveredLate   = "DELIVERED_LATE"
-	DelayCancelled       = "CANCELLED"
-	DelayUnknown         = "UNKNOWN"
+	DelayOnTime         = "ON_TIME"
+	DelayWaitingPayment = "WAITING_FOR_PAYMENT"
+	DelayRestaurantPrep = "RESTAURANT_PREP_DELAY"
+	DelayNoRider        = "NO_RIDER_AVAILABLE"
+	DelayWaitingRider   = "WAITING_FOR_RIDER"
+	DelayRiderPickup    = "RIDER_PICKUP_DELAY"
+	DelayTransit        = "TRANSIT_DELAY"
+	DelayDeliveredLate  = "DELIVERED_LATE"
+	DelayCancelled      = "CANCELLED"
+	DelayUnknown        = "UNKNOWN"
 )
 
 // IsValidManualTransition reports whether (from -> to) is permitted on POST /api/orders/{id}/status.
@@ -69,21 +69,21 @@ func RoleAllowedForTransition(from, to, role string) bool {
 }
 
 type DelayInput struct {
-	Status          string
-	HasRider        bool
-	PlacedAt        time.Time
-	AcceptedAt      *time.Time
-	ReadyAt         *time.Time
-	AssignedAt      *time.Time
-	PickedUpAt      *time.Time
-	DeliveredAt     *time.Time
-	ExpiredOffers   int
-	PickupLat       float64
-	PickupLng       float64
-	DropoffLat      float64
-	DropoffLng      float64
-	AvgSpeedKMH     float64
-	Now             time.Time
+	Status        string
+	HasRider      bool
+	PlacedAt      time.Time
+	AcceptedAt    *time.Time
+	ReadyAt       *time.Time
+	AssignedAt    *time.Time
+	PickedUpAt    *time.Time
+	DeliveredAt   *time.Time
+	ExpiredOffers int
+	PickupLat     float64
+	PickupLng     float64
+	DropoffLat    float64
+	DropoffLng    float64
+	AvgSpeedKMH   float64
+	Now           time.Time
 }
 
 func ClassifyDelay(in DelayInput) string {
@@ -151,6 +151,9 @@ func HaversineKM(lat1, lng1, lat2, lng2 float64) float64 {
 	rLat2 := lat2 * math.Pi / 180.0
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
 		math.Cos(rLat1)*math.Cos(rLat2)*math.Sin(dLng/2)*math.Sin(dLng/2)
+	if a > 1 {
+		a = 1
+	}
 	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 	return earthRadiusKM * c
 }

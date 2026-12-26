@@ -106,7 +106,7 @@ func TestPhase6AISupportToolCallsAndFallbacks(t *testing.T) {
 		case 5:
 			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is now PICKED_UP and on the way!\",\"reported_status\":\"PICKED_UP\",\"reported_delay_reason\":\"ON_TIME\"}"}]}}]}`))
 		default:
-			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"answer\":\"Your order is READY and not yet DELIVERED. We are matching a rider.\",\"reported_status\":\"READY\",\"reported_delay_reason\":\"WAITING_FOR_RIDER\"}"}]}}]}`))
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Checking tool result first."},{"text":"{\"answer\":\"Your order is READY and not yet DELIVERED. We are matching a rider.\",\"reported_status\":\"READY\",\"reported_delay_reason\":\"WAITING_FOR_RIDER\"}"}]}}]}`))
 		}
 	}))
 	defer mockGemini.Close()

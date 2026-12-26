@@ -61,24 +61,42 @@ func New(status int, code, msg string, details ...any) *APIError {
 	}
 }
 
-func BadRequest(msg string) *APIError            { return New(http.StatusBadRequest, CodeBadRequest, msg) }
-func IdempotencyKeyMissing() *APIError           { return New(http.StatusBadRequest, CodeIdempotencyKeyMissing, "Idempotency-Key header is required.") }
-func InvalidCoordinates(msg string) *APIError    { return New(http.StatusBadRequest, CodeInvalidCoordinates, msg) }
-func Unauthorized(msg string) *APIError          { return New(http.StatusUnauthorized, CodeUnauthorized, msg) }
-func InvalidSignature(msg string) *APIError      { return New(http.StatusUnauthorized, CodeInvalidSignature, msg) }
-func WebhookExpired(msg string) *APIError        { return New(http.StatusUnauthorized, CodeWebhookExpired, msg) }
-func Forbidden(msg string) *APIError             { return New(http.StatusForbidden, CodeForbidden, msg) }
-func NotFound(msg string) *APIError              { return New(http.StatusNotFound, CodeNotFound, msg) }
-func Conflict(msg string) *APIError              { return New(http.StatusConflict, CodeConflict, msg) }
-func IdempotencyConflict(msg string) *APIError   { return New(http.StatusConflict, CodeIdempotencyConflict, msg) }
-func InvalidTransition(msg string) *APIError     { return New(http.StatusConflict, CodeInvalidTransition, msg) }
-func OrderAlreadyAssigned(msg string) *APIError  { return New(http.StatusConflict, CodeOrderAlreadyAssigned, msg) }
-func OfferExpired(msg string) *APIError          { return New(http.StatusConflict, CodeOfferExpired, msg) }
-func OfferNotPending(msg string) *APIError       { return New(http.StatusConflict, CodeOfferNotPending, msg) }
-func RiderAtCapacity(msg string) *APIError       { return New(http.StatusConflict, CodeRiderAtCapacity, msg) }
-func PaymentAmountMismatch(msg string) *APIError { return New(http.StatusConflict, CodePaymentAmountMismatch, msg) }
-func RateLimited(msg string) *APIError           { return New(http.StatusTooManyRequests, CodeRateLimited, msg) }
-func Internal(msg string) *APIError              { return New(http.StatusInternalServerError, CodeInternalError, msg) }
+func BadRequest(msg string) *APIError { return New(http.StatusBadRequest, CodeBadRequest, msg) }
+func IdempotencyKeyMissing() *APIError {
+	return New(http.StatusBadRequest, CodeIdempotencyKeyMissing, "Idempotency-Key header is required.")
+}
+func InvalidCoordinates(msg string) *APIError {
+	return New(http.StatusBadRequest, CodeInvalidCoordinates, msg)
+}
+func Unauthorized(msg string) *APIError { return New(http.StatusUnauthorized, CodeUnauthorized, msg) }
+func InvalidSignature(msg string) *APIError {
+	return New(http.StatusUnauthorized, CodeInvalidSignature, msg)
+}
+func WebhookExpired(msg string) *APIError {
+	return New(http.StatusUnauthorized, CodeWebhookExpired, msg)
+}
+func Forbidden(msg string) *APIError { return New(http.StatusForbidden, CodeForbidden, msg) }
+func NotFound(msg string) *APIError  { return New(http.StatusNotFound, CodeNotFound, msg) }
+func Conflict(msg string) *APIError  { return New(http.StatusConflict, CodeConflict, msg) }
+func IdempotencyConflict(msg string) *APIError {
+	return New(http.StatusConflict, CodeIdempotencyConflict, msg)
+}
+func InvalidTransition(msg string) *APIError {
+	return New(http.StatusConflict, CodeInvalidTransition, msg)
+}
+func OrderAlreadyAssigned(msg string) *APIError {
+	return New(http.StatusConflict, CodeOrderAlreadyAssigned, msg)
+}
+func OfferExpired(msg string) *APIError    { return New(http.StatusConflict, CodeOfferExpired, msg) }
+func OfferNotPending(msg string) *APIError { return New(http.StatusConflict, CodeOfferNotPending, msg) }
+func RiderAtCapacity(msg string) *APIError { return New(http.StatusConflict, CodeRiderAtCapacity, msg) }
+func PaymentAmountMismatch(msg string) *APIError {
+	return New(http.StatusConflict, CodePaymentAmountMismatch, msg)
+}
+func RateLimited(msg string) *APIError { return New(http.StatusTooManyRequests, CodeRateLimited, msg) }
+func Internal(msg string) *APIError {
+	return New(http.StatusInternalServerError, CodeInternalError, msg)
+}
 
 // InstallHuma overrides Huma's default RFC 9457 errors with APIError globally.
 // Safe to call concurrently from tests; must run before registering Huma routes.
@@ -135,6 +153,8 @@ func statusCodeToErrCode(status int) string {
 		return CodeMethodNotAllowed
 	case http.StatusConflict:
 		return CodeConflict
+	case http.StatusRequestEntityTooLarge:
+		return CodePayloadTooLarge
 	case http.StatusUnprocessableEntity:
 		return CodeValidationError
 	case http.StatusTooManyRequests:

@@ -113,6 +113,9 @@ func (s *Service) Register(ctx context.Context, input *RegisterInput) (*AuthOutp
 		}
 	}
 
+	if len(input.Body.Password) > 72 {
+		return nil, apierr.BadRequest("password must be at most 72 bytes")
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(input.Body.Password), bcryptCost)
 	if err != nil {
 		return nil, apierr.Internal("failed to hash password")
@@ -179,11 +182,11 @@ func (s *Service) Register(ctx context.Context, input *RegisterInput) (*AuthOutp
 func (s *Service) Login(ctx context.Context, input *LoginInput) (*AuthOutput, error) {
 	email := strings.ToLower(strings.TrimSpace(input.Body.Email))
 	var (
-		userID   uuid.UUID
-		role     string
-		hashPtr  *string
-		riderID  *uuid.UUID
-		restID   *uuid.UUID
+		userID  uuid.UUID
+		role    string
+		hashPtr *string
+		riderID *uuid.UUID
+		restID  *uuid.UUID
 	)
 	err := s.pool.QueryRow(ctx, `
 		SELECT u.id, u.role, u.password_hash, r.id, rest.id
