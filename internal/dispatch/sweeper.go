@@ -50,10 +50,15 @@ func (e *Engine) SweepOnce(ctx context.Context) bool {
 	}
 
 	var hasActive bool
-	_ = e.pool.QueryRow(ctx, `
+	if err := e.pool.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM dispatch_jobs)
 		    OR EXISTS (SELECT 1 FROM dispatch_offers WHERE status = 'PENDING')
-	`).Scan(&hasActive)
+	`).Scan(&hasActive); err != nil {
+		if ctx.Err() == nil {
+			e.logger.Error("sweeper_check_active_error", "error", err)
+		}
+		return true
+	}
 	return hasActive
 }
 

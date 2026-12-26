@@ -3,7 +3,6 @@ package eval
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/http"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -96,7 +95,7 @@ func (s *Service) CreateActors(ctx context.Context, input *ActorsInput) (*Actors
 		return nil, apierr.InvalidCoordinates("near.lat and near.lng are required when creating restaurants")
 	}
 	if b.Near != nil {
-		if b.Near.Lat == nil || b.Near.Lng == nil || !validCoords(*b.Near.Lat, *b.Near.Lng) {
+		if b.Near.Lat == nil || b.Near.Lng == nil || !apierr.ValidCoords(*b.Near.Lat, *b.Near.Lng) {
 			return nil, apierr.InvalidCoordinates("near.lat must be in [-90,90] and near.lng in [-180,180]")
 		}
 		lat, lng = *b.Near.Lat, *b.Near.Lng
@@ -177,11 +176,4 @@ func (s *Service) CreateActors(ctx context.Context, input *ActorsInput) (*Actors
 	out.Body.Restaurants = restaurants
 	out.Body.Customers = customers
 	return out, nil
-}
-
-func validCoords(lat, lng float64) bool {
-	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
-		return false
-	}
-	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
 }

@@ -89,7 +89,7 @@ func PublishStatusEvent(ctx context.Context, locStore *locations.Store, ev order
 func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	claims, err := h.authenticate(r)
 	if err != nil {
-		apierr.WriteJSON(w, err.(*apierr.APIError))
+		writeErr(w, err)
 		return
 	}
 
@@ -101,7 +101,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Pre-flight DB-only existence & ownership check BEFORE Redis Subscribe or 200 text/event-stream headers.
 	if _, _, _, err := h.loadOrderSnapshot(r.Context(), claims, orderID, false); err != nil {
-		apierr.WriteJSON(w, err.(*apierr.APIError))
+		writeErr(w, err)
 		return
 	}
 
@@ -116,7 +116,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	snapshotReadStart := time.Now().UTC()
 	snap, pickup, dropoff, err := h.loadOrderSnapshot(r.Context(), claims, orderID, true)
 	if err != nil {
-		apierr.WriteJSON(w, err.(*apierr.APIError))
+		writeErr(w, err)
 		return
 	}
 	snap.TS = snapshotReadStart.Format(time.RFC3339Nano)
@@ -303,6 +303,15 @@ func (h *SSEHandler) loadOrderSnapshot(ctx context.Context, claims auth.Claims, 
 		DistanceKM:      dist,
 		TS:              time.Now().UTC().Format(time.RFC3339Nano),
 	}, pickup, dropoff, nil
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	var ae *apierr.APIError
+	if errors.As(err, &ae) {
+		apierr.WriteJSON(w, ae)
+		return
+	}
+	apierr.WriteJSON(w, apierr.Internal("internal server error"))
 }
 
 func isTerminalStatus(status string) bool {

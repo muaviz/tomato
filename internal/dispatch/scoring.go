@@ -99,6 +99,7 @@ func (e *Engine) getSurgeStats(ctx context.Context) SurgeStats {
 		return st
 	}
 
+	// shortcut: capped at 500 riders for surge ratio, scan in pages above 500 active free riders.
 	rows, err := e.pool.Query(ctx, `SELECT id FROM riders WHERE active_count < capacity LIMIT 500`)
 	if err != nil {
 		e.surgeMu.Lock()
@@ -109,9 +110,14 @@ func (e *Engine) getSurgeStats(ctx context.Context) SurgeStats {
 	var ids []uuid.UUID
 	for rows.Next() {
 		var id uuid.UUID
-		if err := rows.Scan(&id); err == nil {
-			ids = append(ids, id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			e.surgeMu.Lock()
+			st := e.surgeCache
+			e.surgeMu.Unlock()
+			return st
 		}
+		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()

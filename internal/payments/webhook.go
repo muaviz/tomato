@@ -40,10 +40,6 @@ func NewWebhookHandler(pool *pgxpool.Pool, secret string, tolerance time.Duratio
 	}
 }
 
-func (h *WebhookHandler) SetOnStatusChange(fn func(ctx context.Context, ev orders.StatusEvent)) {
-	h.onStatusChange = fn
-}
-
 type webhookPayload struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`

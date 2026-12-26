@@ -67,6 +67,11 @@ func (h *Hub) Subscribe(ctx context.Context, channel string) (<-chan []byte, fun
 			return nil, nil, err
 		}
 	case <-ctx.Done():
+		// Command may already be queued; send best-effort unsub so the owner goroutine never leaks the Redis subscription.
+		select {
+		case h.cmdCh <- hubCmd{unsub: true, channel: channel, subCh: subCh}:
+		case <-h.doneCh:
+		}
 		return nil, nil, ctx.Err()
 	case <-h.doneCh:
 		return nil, nil, context.Canceled

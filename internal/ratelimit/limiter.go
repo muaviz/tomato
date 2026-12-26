@@ -40,18 +40,6 @@ func NewLimiter(rdb *redis.Client, tokens *auth.TokenManager, logger *slog.Logge
 	}
 }
 
-func (l *Limiter) SetLimits(generalRPM, locationRPM, supportRPM int) {
-	if generalRPM > 0 {
-		l.generalRPM = generalRPM
-	}
-	if locationRPM > 0 {
-		l.locationRPM = locationRPM
-	}
-	if supportRPM > 0 {
-		l.supportRPM = supportRPM
-	}
-}
-
 // Middleware enforces per-actor fixed-window rate limits using Redis INCR + EXPIRE.
 // Exempt routes (/healthz, /readyz, /docs, /openapi.json, /api/eval/*, /api/payments/webhook)
 // and unauthenticated requests pass through untouched. Fails open on Redis error.

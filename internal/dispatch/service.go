@@ -340,12 +340,16 @@ func (e *Engine) cancelRiderOtherPendingOffers(ctx context.Context, riderID, acc
 			continue
 		}
 		if tag.RowsAffected() > 0 && st == orders.StatusReady && ar == nil {
-			_, _ = tx.Exec(ctx, `
+			if _, err := tx.Exec(ctx, `
 				INSERT INTO dispatch_jobs (order_id, next_attempt_at, locked_until, updated_at)
 				VALUES ($1, NOW(), NULL, NOW())
 				ON CONFLICT (order_id) DO UPDATE
 				SET next_attempt_at = NOW(), locked_until = NULL, updated_at = NOW()
-			`, p.orderID)
+			`, p.orderID); err != nil {
+				e.logger.Warn("dispatch_requeue_job_failed", "order_id", p.orderID, "error", err)
+				_ = tx.Rollback(ctx)
+				continue
+			}
 			requeued = true
 		}
 		_ = tx.Commit(ctx)

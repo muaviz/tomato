@@ -295,7 +295,7 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 		idStrings[i] = c.RiderID.String()
 	}
 	rows, err := e.pool.Query(ctx, `
-		SELECT r.id, r.active_count
+		SELECT r.id, r.active_count, r.capacity
 		FROM riders r
 		WHERE r.id = ANY($1::uuid[])
 		  AND r.active_count < r.capacity
@@ -309,34 +309,35 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 	}
 	defer rows.Close()
 
-	activeCounts := make(map[uuid.UUID]int, len(candidates))
-	var busyIDs []string
+	type riderLoad struct{ active, capacity int }
+	loads := make(map[uuid.UUID]riderLoad, len(candidates))
+	var batchIDs []string
 	for rows.Next() {
 		var rid uuid.UUID
-		var ac int
-		if err := rows.Scan(&rid, &ac); err != nil {
+		var ac, capVal int
+		if err := rows.Scan(&rid, &ac, &capVal); err != nil {
 			return nil, err
 		}
-		activeCounts[rid] = ac
-		if ac > 0 {
-			busyIDs = append(busyIDs, rid.String())
+		loads[rid] = riderLoad{active: ac, capacity: capVal}
+		if ac == 1 && capVal == 2 {
+			batchIDs = append(batchIDs, rid.String())
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(activeCounts) == 0 {
+	if len(loads) == 0 {
 		return nil, nil
 	}
 
-	// Fetch existing active orders in one query for riders being considered for 2-order route batching.
-	existingByRider := make(map[uuid.UUID]activeOrderInfo, len(busyIDs))
-	if len(busyIDs) > 0 {
+	// Fetch existing active orders in one query for capacity-2 riders considered for 2-order route batching.
+	existingByRider := make(map[uuid.UUID]activeOrderInfo, len(batchIDs))
+	if len(batchIDs) > 0 {
 		oRows, err := e.pool.Query(ctx, `
 			SELECT assigned_rider_id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
 			FROM orders
 			WHERE assigned_rider_id = ANY($1::uuid[]) AND status IN ('READY', 'PICKED_UP')
-		`, busyIDs)
+		`, batchIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -363,12 +364,12 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 		found     bool
 	)
 	for _, nr := range candidates {
-		ac, ok := activeCounts[nr.RiderID]
+		rl, ok := loads[nr.RiderID]
 		if !ok {
 			continue
 		}
-		score := nr.DistanceKM + float64(ac)*activeLoadPenKM
-		if ac == 1 {
+		score := nr.DistanceKM + float64(rl.active)*activeLoadPenKM
+		if rl.active == 1 && rl.capacity == 2 {
 			existing, hasOrder := existingByRider[nr.RiderID]
 			if !hasOrder {
 				continue
@@ -423,8 +424,13 @@ func (e *Engine) createOfferTX(ctx context.Context, orderID, riderID uuid.UUID) 
 		return 500 * time.Millisecond, true
 	}
 	if status != orders.StatusReady || assignedRider != nil {
-		_, _ = tx.Exec(ctx, `DELETE FROM dispatch_jobs WHERE order_id = $1`, orderID)
-		_ = tx.Commit(ctx)
+		if _, err := tx.Exec(ctx, `DELETE FROM dispatch_jobs WHERE order_id = $1`, orderID); err != nil {
+			e.logger.Warn("dispatch_delete_job_failed", "order_id", orderID, "error", err)
+			return 500 * time.Millisecond, true
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 500 * time.Millisecond, true
+		}
 		return 0, false
 	}
 
@@ -435,14 +441,19 @@ func (e *Engine) createOfferTX(ctx context.Context, orderID, riderID uuid.UUID) 
 		LIMIT 1
 	`, orderID).Scan(&existingExpiry)
 	if err == nil {
-		_, _ = tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			UPDATE dispatch_jobs
 			SET next_attempt_at = GREATEST(next_attempt_at, $2 + interval '1 second'),
 			    locked_until = NULL,
 			    updated_at = NOW()
 			WHERE order_id = $1
-		`, orderID, existingExpiry)
-		_ = tx.Commit(ctx)
+		`, orderID, existingExpiry); err != nil {
+			e.logger.Warn("dispatch_reschedule_job_failed", "order_id", orderID, "error", err)
+			return 500 * time.Millisecond, true
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 500 * time.Millisecond, true
+		}
 		e.WakeSweeper()
 		return 0, false
 	}

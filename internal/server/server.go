@@ -33,13 +33,9 @@ const maxBodyBytes = 1 << 20 // 1 MiB
 
 type Server struct {
 	Router      http.Handler
-	API         huma.API
-	Orders      *orders.Service
-	Payments    *payments.WebhookHandler
 	Locations   *locations.Store
 	Dispatch    *dispatch.Engine
 	TrackingHub *tracking.Hub
-	Support     *support.Service
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
@@ -156,13 +152,9 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 
 	return &Server{
 		Router:      r,
-		API:         api,
-		Orders:      ordersSvc,
-		Payments:    paymentsHandler,
 		Locations:   locStore,
 		Dispatch:    dispatchEngine,
 		TrackingHub: trackingHub,
-		Support:     supportSvc,
 	}
 }
 

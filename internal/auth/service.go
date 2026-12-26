@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"errors"
-	"math"
 	"net/http"
 	"strings"
 
@@ -109,7 +108,7 @@ func (s *Service) Register(ctx context.Context, input *RegisterInput) (*AuthOutp
 		capacity = *input.Body.Capacity
 	}
 	if role == RoleRestaurant {
-		if input.Body.Lat == nil || input.Body.Lng == nil || !validCoords(*input.Body.Lat, *input.Body.Lng) {
+		if input.Body.Lat == nil || input.Body.Lng == nil || !apierr.ValidCoords(*input.Body.Lat, *input.Body.Lng) {
 			return nil, apierr.InvalidCoordinates("restaurant registration requires valid lat (-90..90) and lng (-180..180)")
 		}
 	}
@@ -222,11 +221,4 @@ func (s *Service) Login(ctx context.Context, input *LoginInput) (*AuthOutput, er
 		resp.RestaurantID = restID.String()
 	}
 	return &AuthOutput{Status: http.StatusOK, Body: resp}, nil
-}
-
-func validCoords(lat, lng float64) bool {
-	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
-		return false
-	}
-	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
 }

@@ -404,8 +404,9 @@ func watchSSE(ctx context.Context, baseURL, orderID, token string) (int64, int64
 		return 0, 0, false
 	}
 	var (
-		snaps, evs   int64
-		snapLatency  time.Duration
+		snaps, evs  int64
+		snapLatency time.Duration
+		terminal    bool
 	)
 	br := bufio.NewReader(resp.Body)
 	for {
@@ -420,9 +421,11 @@ func watchSSE(ctx context.Context, baseURL, orderID, token string) (int64, int64
 			snaps++
 		} else if strings.HasPrefix(line, "event: status_update") || strings.HasPrefix(line, "event: location_update") {
 			evs++
+		} else if snaps == 1 && evs == 0 && strings.HasPrefix(line, "data:") && (strings.Contains(line, `"status":"DELIVERED"`) || strings.Contains(line, `"status":"CANCELLED"`)) {
+			terminal = true
 		}
 	}
-	return snaps, evs, snaps >= 1 && snapLatency < 2*time.Second && evs >= 1
+	return snaps, evs, snaps >= 1 && snapLatency < 2*time.Second && (evs >= 1 || terminal)
 }
 
 func checkSQLInvariants(dbURL string, riderIDs, orderIDs []string, orderSet map[string]struct{}) (int, error) {

@@ -2,6 +2,7 @@ package apierr
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"sync"
 
@@ -111,6 +112,13 @@ func WriteJSON(w http.ResponseWriter, apiErr *APIError) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(apiErr.status)
 	_ = json.NewEncoder(w).Encode(apiErr)
+}
+
+func ValidCoords(lat, lng float64) bool {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
+		return false
+	}
+	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
 }
 
 func statusCodeToErrCode(status int) string {

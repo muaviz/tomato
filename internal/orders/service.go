@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -104,10 +103,6 @@ func NewService(pool *pgxpool.Pool, authSvc *auth.Service, avgSpeedKMH float64, 
 	}
 }
 
-func (s *Service) SetHooks(hooks Hooks) {
-	s.hooks = hooks
-}
-
 type CreateOrderInput struct {
 	Authorization  string `header:"Authorization"`
 	IdempotencyKey string `header:"Idempotency-Key"`
@@ -198,7 +193,7 @@ func (s *Service) Create(ctx context.Context, input *CreateOrderInput) (*CreateO
 		return nil, apierr.BadRequest("restaurant_id must be a valid UUID")
 	}
 	if input.Body.Dropoff == nil || input.Body.Dropoff.Lat == nil || input.Body.Dropoff.Lng == nil ||
-		!validCoords(*input.Body.Dropoff.Lat, *input.Body.Dropoff.Lng) {
+		!apierr.ValidCoords(*input.Body.Dropoff.Lat, *input.Body.Dropoff.Lng) {
 		return nil, apierr.InvalidCoordinates("dropoff.lat must be in [-90,90] and dropoff.lng in [-180,180]")
 	}
 	dropoff := Point{Lat: *input.Body.Dropoff.Lat, Lng: *input.Body.Dropoff.Lng}
@@ -688,11 +683,4 @@ func computeRequestHash(restID uuid.UUID, dropoff Point, address string, items [
 	raw, _ := json.Marshal(canon)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
-}
-
-func validCoords(lat, lng float64) bool {
-	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
-		return false
-	}
-	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
 }
