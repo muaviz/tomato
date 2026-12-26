@@ -22,6 +22,7 @@ import (
 	"github.com/muaviz/tomato/internal/locations"
 	"github.com/muaviz/tomato/internal/orders"
 	"github.com/muaviz/tomato/internal/payments"
+	"github.com/muaviz/tomato/internal/support"
 	"github.com/muaviz/tomato/internal/tracking"
 	"github.com/redis/go-redis/v9"
 )
@@ -36,6 +37,7 @@ type Server struct {
 	Locations   *locations.Store
 	Dispatch    *dispatch.Engine
 	TrackingHub *tracking.Hub
+	Support     *support.Service
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
@@ -141,6 +143,10 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	r.Get("/api/orders/{id}/track", sseHandler.ServeHTTP)
 	tracking.RegisterOpenAPI(api)
 
+	geminiClient := support.NewGeminiClient(cfg.GeminiBaseURL, cfg.GeminiModel, cfg.GeminiAPIKey, cfg.GeminiTimeout)
+	supportSvc := support.NewService(pool, locStore, authSvc, geminiClient, cfg.AvgRiderSpeedKMH, logger)
+	supportSvc.RegisterRoutes(api)
+
 	return &Server{
 		Router:      r,
 		API:         api,
@@ -149,6 +155,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 		Locations:   locStore,
 		Dispatch:    dispatchEngine,
 		TrackingHub: trackingHub,
+		Support:     supportSvc,
 	}
 }
 

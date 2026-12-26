@@ -231,10 +231,11 @@ func (s *Store) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float64
 		results = append(results, NearbyRider{RiderID: rid, DistanceKM: l.Dist})
 	}
 	if len(staleNames) > 0 {
-		// Batch atomic Lua prunes in one round-trip (avoids N serial RTTs on Upstash).
+		// Batch atomic Lua prunes in one round-trip using Eval (not Run) because go-redis pipelines
+		// do not auto-retry NOSCRIPT after a Redis restart or script-cache flush.
 		pipe := s.rdb.Pipeline()
 		for _, name := range staleNames {
-			stalePruneScript.Run(ctx, pipe, []string{KeyRidersGeo, OnlineKey(name)}, name)
+			stalePruneScript.Eval(ctx, pipe, []string{KeyRidersGeo, OnlineKey(name)}, name)
 		}
 		_, _ = pipe.Exec(ctx)
 	}

@@ -46,6 +46,7 @@ func TestPhase3LocationsGeoTTLAndPruning(t *testing.T) {
 	}
 	rdb := redis.NewClient(opt)
 	defer func() { _ = rdb.Close() }()
+	_ = rdb.Del(ctx, locations.KeyRidersGeo).Err()
 
 	// Use short 2s online TTL so we test real Redis expiry + atomic Lua stale pruning!
 	cfg := config.Defaults()
