@@ -6,7 +6,7 @@ Project rules and invariants for coding agents working in this repo. Keep this f
 Backend for **Tomato Live**: order dispatch and live tracking designed for 50k orders/day in one city and graded against **100 riders / 300 orders in 2 minutes** with **zero double assignment**.
 
 ## Project Stack (LOCKED)
-- Runtime / Framework: **Go 1.25** + `chi` + `huma/v2` (auto OpenAPI 3.1 at `/docs`; mount raw-body payment webhook and SSE `/track` directly on `chi` and register their OpenAPI docs in `huma`)
+- Runtime / Framework: **Go 1.26** (`1.26.10` in `go.mod` for `huma/v2@v2.41.0`) + `chi` + `huma/v2` (auto OpenAPI 3.1 at `/docs`; mount raw-body payment webhook and SSE `/track` directly on `chi` and register their OpenAPI docs in `huma`)
 - Primary DB (source of truth): **PostgreSQL** via `pgx/v5` (embedded `.sql` migrations via `embed.FS`, run on startup)
 - Ephemeral store / GEO / Pub-Sub: **Redis** via `go-redis/v9`
 - Async dispatch queue & 30s expiry sweeper: **PostgreSQL (`FOR UPDATE SKIP LOCKED`)** + in-process Go channel wake-up (zero idle Redis polling to protect Upstash free-tier 500k commands/mo, and atomic enqueue with `READY` commit!)
