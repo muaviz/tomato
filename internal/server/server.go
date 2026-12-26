@@ -23,6 +23,7 @@ import (
 	"github.com/muaviz/tomato/internal/locations"
 	"github.com/muaviz/tomato/internal/orders"
 	"github.com/muaviz/tomato/internal/payments"
+	"github.com/muaviz/tomato/internal/ratelimit"
 	"github.com/muaviz/tomato/internal/support"
 	"github.com/muaviz/tomato/internal/tracking"
 	"github.com/redis/go-redis/v9"
@@ -44,6 +45,8 @@ type Server struct {
 func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Server {
 	apierr.InstallHuma()
 
+	tokens := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
+
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(requestIDHeaderMiddleware)
@@ -52,6 +55,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	r.Use(corsMiddleware(cfg.CORSOrigins))
 	r.Use(bodyLimitMiddleware(maxBodyBytes))
 	r.Use(nonSSETimeoutMiddleware(15 * time.Second))
+	r.Use(ratelimit.NewLimiter(rdb, tokens, logger).Middleware)
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		apierr.WriteJSON(w, apierr.NotFound("route not found"))
@@ -101,7 +105,6 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 
 	api := humachi.New(r, humaCfg)
 
-	tokens := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
 	authSvc := auth.NewService(pool, tokens)
 	authSvc.RegisterRoutes(api)
 
@@ -122,6 +125,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, logger *slog.
 	dispatchEngine := dispatch.NewEngine(pool, locStore, authSvc, cfg, logger)
 	dispatchEngine.SetCallbacks(publishStatus, computeETA)
 	dispatchEngine.RegisterRoutes(api)
+	dispatchEngine.RegisterStatsRoute(api)
 
 	ordersSvc := orders.NewService(pool, authSvc, cfg.AvgRiderSpeedKMH, orders.Hooks{
 		GetRiderPos:    locStore.GetRiderPos,

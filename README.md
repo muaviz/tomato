@@ -78,7 +78,7 @@ curl -X POST http://localhost:8080/api/eval/actors \
 | M7 AI support | Done | 2-turn Gemini REST (`x-goog-api-key`, `get_order_status`), `thoughtSignature` echo, grounding guard, deterministic fallback |
 | G1 Concurrency race tests | Done | `go test -race ./...` covers 10-way double accept, capacity-2 race, late accept, idempotent create race |
 | G2 Load simulator | Done | `cmd/sim` (100 riders / 300 orders / 2 min + chaos double-accept + SSE watchers + SQL invariants) |
-| Bonus: Rate limiting / Surge / Batching | Planned | Phase 8 (after core deployment verification) |
+| Bonus: Rate limiting / Surge / Batching | Done | Redis actor-keyed limiter (fail-open, `429` + `Retry-After`), surge radius/scoring + `GET /api/stats`, 2-order route batching (`READY`/`PICKED_UP` anchors) |
 
 ## Verification Commands
 

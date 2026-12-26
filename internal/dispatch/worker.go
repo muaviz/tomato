@@ -28,6 +28,9 @@ type Engine struct {
 	wg             sync.WaitGroup
 	onStatusChange func(ctx context.Context, ev orders.StatusEvent)
 	computeETA     func(status string, hasRider bool, pickup, dropoff orders.Point, riderPos *orders.RiderLocationDTO) *int
+	surgeMu        sync.Mutex
+	surgeCache     SurgeStats
+	surgeAt        time.Time
 }
 
 func NewEngine(
@@ -178,11 +181,13 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 		assignedRider *uuid.UUID
 		pickupLat     float64
 		pickupLng     float64
+		dropoffLat    float64
+		dropoffLng    float64
 	)
 	err := e.pool.QueryRow(ctx, `
-		SELECT status, assigned_rider_id, pickup_lat, pickup_lng
+		SELECT status, assigned_rider_id, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
 		FROM orders WHERE id = $1
-	`, job.OrderID).Scan(&status, &assignedRider, &pickupLat, &pickupLng)
+	`, job.OrderID).Scan(&status, &assignedRider, &pickupLat, &pickupLng, &dropoffLat, &dropoffLng)
 	if errors.Is(err, pgx.ErrNoRows) || status != orders.StatusReady || assignedRider != nil {
 		_, _ = e.pool.Exec(ctx, `DELETE FROM dispatch_jobs WHERE order_id = $1`, job.OrderID)
 		return
@@ -218,6 +223,10 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 	}
 
 	stage := job.RadiusStage
+	// Under surge, jump directly from stage 0 (3 km) to stage 1 (8 km) so orders match faster.
+	if stage == 0 && len(e.cfg.RadiiKm) > 1 && e.getSurgeStats(ctx).SurgeRatio > 1.5 {
+		stage = 1
+	}
 	if stage < 0 || stage >= len(e.cfg.RadiiKm) {
 		stage = len(e.cfg.RadiiKm) - 1
 	}
@@ -233,14 +242,16 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 	for _, id := range job.TriedRiderIDs {
 		tried[id] = struct{}{}
 	}
-	candidates := make([]uuid.UUID, 0, len(nearby))
+	candidates := make([]locations.NearbyRider, 0, len(nearby))
 	for _, nr := range nearby {
 		if _, seen := tried[nr.RiderID]; !seen {
-			candidates = append(candidates, nr.RiderID)
+			candidates = append(candidates, nr)
 		}
 	}
 
-	chosen, err := e.pickEligibleRider(ctx, candidates)
+	newPickup := orders.Point{Lat: pickupLat, Lng: pickupLng}
+	newDropoff := orders.Point{Lat: dropoffLat, Lng: dropoffLng}
+	chosen, err := e.pickEligibleRider(ctx, candidates, newPickup, newDropoff)
 	if err != nil {
 		e.logger.Error("dispatch_filter_error", "order_id", job.OrderID, "error", err)
 		e.releaseJobRetry(ctx, job.OrderID, 1*time.Second)
@@ -275,16 +286,16 @@ func (e *Engine) processJob(ctx context.Context, job claimedJob) {
 	e.createOffer(ctx, job.OrderID, *chosen)
 }
 
-func (e *Engine) pickEligibleRider(ctx context.Context, candidates []uuid.UUID) (*uuid.UUID, error) {
+func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.NearbyRider, newPickup, newDropoff orders.Point) (*uuid.UUID, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 	idStrings := make([]string, len(candidates))
 	for i, c := range candidates {
-		idStrings[i] = c.String()
+		idStrings[i] = c.RiderID.String()
 	}
 	rows, err := e.pool.Query(ctx, `
-		SELECT r.id
+		SELECT r.id, r.active_count
 		FROM riders r
 		WHERE r.id = ANY($1::uuid[])
 		  AND r.active_count < r.capacity
@@ -298,25 +309,92 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []uuid.UUID) 
 	}
 	defer rows.Close()
 
-	eligible := make(map[uuid.UUID]struct{}, len(candidates))
+	activeCounts := make(map[uuid.UUID]int, len(candidates))
+	var busyIDs []string
 	for rows.Next() {
 		var rid uuid.UUID
-		if err := rows.Scan(&rid); err != nil {
+		var ac int
+		if err := rows.Scan(&rid, &ac); err != nil {
 			return nil, err
 		}
-		eligible[rid] = struct{}{}
+		activeCounts[rid] = ac
+		if ac > 0 {
+			busyIDs = append(busyIDs, rid.String())
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Preserve Redis GEO distance-ascending order.
-	for _, cid := range candidates {
-		if _, ok := eligible[cid]; ok {
-			v := cid
-			return &v, nil
+	if len(activeCounts) == 0 {
+		return nil, nil
+	}
+
+	// Fetch existing active orders in one query for riders being considered for 2-order route batching.
+	existingByRider := make(map[uuid.UUID]activeOrderInfo, len(busyIDs))
+	if len(busyIDs) > 0 {
+		oRows, err := e.pool.Query(ctx, `
+			SELECT assigned_rider_id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
+			FROM orders
+			WHERE assigned_rider_id = ANY($1::uuid[]) AND status IN ('READY', 'PICKED_UP')
+		`, busyIDs)
+		if err != nil {
+			return nil, err
+		}
+		for oRows.Next() {
+			var rid uuid.UUID
+			var info activeOrderInfo
+			if err := oRows.Scan(&rid, &info.Status, &info.Pickup.Lat, &info.Pickup.Lng, &info.Dropoff.Lat, &info.Dropoff.Lng); err != nil {
+				oRows.Close()
+				return nil, err
+			}
+			existingByRider[rid] = info
+		}
+		if err := oRows.Err(); err != nil {
+			oRows.Close()
+			return nil, err
+		}
+		oRows.Close()
+	}
+
+	// Score eligible riders: distance_km + active_count*1.5 (+ 1.0km batch penalty so idle riders win ties).
+	var (
+		bestID    uuid.UUID
+		bestScore float64
+		found     bool
+	)
+	for _, nr := range candidates {
+		ac, ok := activeCounts[nr.RiderID]
+		if !ok {
+			continue
+		}
+		score := nr.DistanceKM + float64(ac)*activeLoadPenKM
+		if ac == 1 {
+			existing, hasOrder := existingByRider[nr.RiderID]
+			if !hasOrder {
+				continue
+			}
+			var pos *orders.RiderLocationDTO
+			if existing.Status == orders.StatusPickedUp && e.locStore != nil {
+				pos, _ = e.locStore.GetRiderPos(ctx, nr.RiderID)
+			}
+			if _, ok := BatchDetourKM(existing, pos, newPickup, newDropoff); !ok {
+				continue
+			}
+			score += batchScorePenKM
+		} else if ac > 1 {
+			// Batching is capped at 2 orders per route.
+			continue
+		}
+		if !found || score < bestScore {
+			bestID = nr.RiderID
+			bestScore = score
+			found = true
 		}
 	}
-	return nil, nil
+	if !found {
+		return nil, nil
+	}
+	return &bestID, nil
 }
 
 // createOffer locks in strict ascending order: orders -> riders -> dispatch_jobs.

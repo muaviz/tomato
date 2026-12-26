@@ -280,6 +280,27 @@ func (s *Store) RemoveActiveOrder(ctx context.Context, riderID, orderID uuid.UUI
 	}
 }
 
+func (s *Store) OnlineCount(ctx context.Context, riderIDs []uuid.UUID) int {
+	if len(riderIDs) == 0 {
+		return 0
+	}
+	keys := make([]string, len(riderIDs))
+	for i, id := range riderIDs {
+		keys[i] = OnlineKey(id.String())
+	}
+	vals, err := s.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, v := range vals {
+		if v != nil {
+			count++
+		}
+	}
+	return count
+}
+
 func (s *Store) Publish(ctx context.Context, orderID string, payload []byte) {
 	if err := s.rdb.Publish(ctx, OrderChannel(orderID), payload).Err(); err != nil && s.logger != nil {
 		s.logger.Warn("redis_publish_failed", "order_id", orderID, "error", err)
