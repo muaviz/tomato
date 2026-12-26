@@ -115,6 +115,7 @@ func main() {
 	var (
 		deliveredCount atomic.Int64
 		acceptedCount  atomic.Int64
+		doubleWins     atomic.Int64
 		createdCount   atomic.Int64
 		readyCount     atomic.Int64
 		apiErrors      atomic.Int64
@@ -179,7 +180,10 @@ func main() {
 						continue
 					}
 					for _, off := range resp.Offers {
-						won := acceptOffer(ctx, client, c.baseURL, riderID, off.OfferID, token, c.chaosDouble)
+						won, doubleWin := acceptOffer(ctx, client, c.baseURL, riderID, off.OfferID, token, c.chaosDouble)
+						if doubleWin {
+							doubleWins.Add(1)
+						}
 						if !won {
 							continue
 						}
@@ -329,6 +333,10 @@ func main() {
 	}
 	acceptMu.Unlock()
 
+	if doubleWins.Load() > 0 {
+		fmt.Printf("VIOLATION: %d offer(s) returned >1 HTTP 200 during chaos double-accept\n", doubleWins.Load())
+		violations++
+	}
 	if apiErrors.Load() > 0 {
 		fmt.Printf("VIOLATION: %d unexpected API errors\n", apiErrors.Load())
 		violations++
@@ -357,11 +365,11 @@ func main() {
 	fmt.Println("PASS: 0 invariant violations!")
 }
 
-func acceptOffer(ctx context.Context, client *http.Client, baseURL, riderID, offerID, token string, chaos bool) bool {
+func acceptOffer(ctx context.Context, client *http.Client, baseURL, riderID, offerID, token string, chaos bool) (bool, bool) {
 	url := baseURL + "/api/riders/" + riderID + "/offers/" + offerID + "/accept"
 	if !chaos {
 		st, _, err := doReq(ctx, client, http.MethodPost, url, token, "", "")
-		return err == nil && st == http.StatusOK
+		return err == nil && st == http.StatusOK, false
 	}
 	var wg sync.WaitGroup
 	var wins atomic.Int32
@@ -376,10 +384,11 @@ func acceptOffer(ctx context.Context, client *http.Client, baseURL, riderID, off
 		}()
 	}
 	wg.Wait()
-	return wins.Load() > 0
+	return wins.Load() > 0, wins.Load() > 1
 }
 
 func watchSSE(ctx context.Context, baseURL, orderID, token string) (int64, int64, bool) {
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/orders/"+orderID+"/track", nil)
 	if err != nil {
 		return 0, 0, false
@@ -394,7 +403,10 @@ func watchSSE(ctx context.Context, baseURL, orderID, token string) (int64, int64
 	if resp.StatusCode != http.StatusOK {
 		return 0, 0, false
 	}
-	var snaps, evs int64
+	var (
+		snaps, evs   int64
+		snapLatency  time.Duration
+	)
 	br := bufio.NewReader(resp.Body)
 	for {
 		line, err := br.ReadString('\n')
@@ -402,12 +414,15 @@ func watchSSE(ctx context.Context, baseURL, orderID, token string) (int64, int64
 			break
 		}
 		if strings.HasPrefix(line, "event: snapshot") {
+			if snaps == 0 {
+				snapLatency = time.Since(start)
+			}
 			snaps++
 		} else if strings.HasPrefix(line, "event: status_update") || strings.HasPrefix(line, "event: location_update") {
 			evs++
 		}
 	}
-	return snaps, evs, snaps >= 1
+	return snaps, evs, snaps >= 1 && snapLatency < 2*time.Second && evs >= 1
 }
 
 func checkSQLInvariants(dbURL string, riderIDs, orderIDs []string, orderSet map[string]struct{}) (int, error) {
@@ -495,6 +510,9 @@ func checkSQLInvariants(dbURL string, riderIDs, orderIDs []string, orderSet map[
 			violations++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
 
 	// Dispatch latency percentiles (ready_at -> assigned_at).
 	lRows, err := pool.Query(ctx, `
@@ -510,6 +528,9 @@ func checkSQLInvariants(dbURL string, riderIDs, orderIDs []string, orderSet map[
 			if err := lRows.Scan(&ms); err == nil {
 				latencies = append(latencies, ms)
 			}
+		}
+		if err := lRows.Err(); err != nil {
+			return 0, err
 		}
 		sort.Float64s(latencies)
 		if len(latencies) > 0 {
