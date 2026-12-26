@@ -91,26 +91,40 @@ func (e *Engine) getSurgeStats(ctx context.Context) SurgeStats {
 	}
 	e.surgeMu.Unlock()
 
-	var readyUnassigned, activeRiders int
-	_ = e.pool.QueryRow(ctx, `SELECT count(*) FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL`).Scan(&readyUnassigned)
-	_ = e.pool.QueryRow(ctx, `SELECT count(*) FROM riders WHERE active_count < capacity`).Scan(&activeRiders)
+	var readyUnassigned int
+	if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL`).Scan(&readyUnassigned); err != nil {
+		e.surgeMu.Lock()
+		st := e.surgeCache
+		e.surgeMu.Unlock()
+		return st
+	}
 
-	// Narrow activeRiders to those currently online in Redis if available (capped to avoid large scans).
-	if activeRiders > 0 && e.locStore != nil {
-		rows, err := e.pool.Query(ctx, `SELECT id FROM riders WHERE active_count < capacity LIMIT 500`)
-		if err == nil {
-			var ids []uuid.UUID
-			for rows.Next() {
-				var id uuid.UUID
-				if rows.Scan(&id) == nil {
-					ids = append(ids, id)
-				}
-			}
-			rows.Close()
-			if len(ids) > 0 {
-				activeRiders = e.locStore.OnlineCount(ctx, ids)
-			}
+	rows, err := e.pool.Query(ctx, `SELECT id FROM riders WHERE active_count < capacity LIMIT 500`)
+	if err != nil {
+		e.surgeMu.Lock()
+		st := e.surgeCache
+		e.surgeMu.Unlock()
+		return st
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		e.surgeMu.Lock()
+		st := e.surgeCache
+		e.surgeMu.Unlock()
+		return st
+	}
+	rows.Close()
+
+	activeRiders := len(ids)
+	if len(ids) > 0 && e.locStore != nil {
+		activeRiders = e.locStore.OnlineCount(ctx, ids)
 	}
 
 	st := ComputeSurge(readyUnassigned, activeRiders)

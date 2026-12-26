@@ -381,9 +381,6 @@ func (e *Engine) pickEligibleRider(ctx context.Context, candidates []locations.N
 				continue
 			}
 			score += batchScorePenKM
-		} else if ac > 1 {
-			// Batching is capped at 2 orders per route.
-			continue
 		}
 		if !found || score < bestScore {
 			bestID = nr.RiderID

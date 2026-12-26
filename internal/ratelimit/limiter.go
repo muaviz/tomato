@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	defaultGeneralRPM  = 120
+	defaultGeneralRPM  = 300
 	defaultLocationRPM = 60
 	defaultSupportRPM  = 20
 	windowSeconds      = 60
